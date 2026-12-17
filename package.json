@@ -1,0 +1,173 @@
+{
+  "name": "antigravity-ide-neko",
+  "displayName": "Gemini 猫娘观察台 · Antigravity IDE Observer",
+  "description": "专为 Antigravity IDE / VS Code 打造的原生无侵入 Gemini 猫娘交互挂件与上下文 / Token / 每日热力图观察窗：五帧表情差分联动、双套默认皮肤、摸头三段式气泡、离线音效、状态栏紧凑胶囊、上下文深度拆解与 18 周热力图。",
+  "version": "1.1.0",
+  "publisher": "antigravity-community",
+  "license": "MIT",
+  "icon": "media/logo.png",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other",
+    "Visualization"
+  ],
+  "keywords": [
+    "antigravity",
+    "gemini",
+    "neko",
+    "catgirl",
+    "observer",
+    "tokens",
+    "context",
+    "heatmap",
+    "pet"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "antigravity-neko-sidebar",
+          "title": "Gemini 猫娘观察台",
+          "icon": "media/activity-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "antigravity-neko-sidebar": [
+        {
+          "type": "webview",
+          "id": "antigravityNeko.petView",
+          "name": "猫娘陪伴窗",
+          "contextualTitle": "Gemini 猫娘"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "antigravityNeko.openObserver",
+        "title": "打开上下文观察窗口",
+        "category": "Antigravity 猫娘观察台",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "antigravityNeko.openHeatmap",
+        "title": "打开 18 周每日 Token 热力图",
+        "category": "Antigravity 猫娘观察台",
+        "icon": "$(calendar)"
+      },
+      {
+        "command": "antigravityNeko.focusPet",
+        "title": "显示 Gemini 猫娘面板",
+        "category": "Antigravity 猫娘观察台",
+        "icon": "$(heart)"
+      },
+      {
+        "command": "antigravityNeko.refresh",
+        "title": "立即刷新会话与 Token 统计",
+        "category": "Antigravity 猫娘观察台",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "antigravityNeko.toggleSound",
+        "title": "开关猫娘音效",
+        "category": "Antigravity 猫娘观察台",
+        "icon": "$(unmute)"
+      },
+      {
+        "command": "antigravityNeko.switchSkin",
+        "title": "切换猫娘默认皮肤（紫瞳 / 粉金异瞳）",
+        "category": "Antigravity 猫娘观察台",
+        "icon": "$(paintcan)"
+      },
+      {
+        "command": "antigravityNeko.toggleOverlay",
+        "title": "开启 / 隐藏全屏透明猫娘浮窗",
+        "category": "Antigravity 猫娘观察台",
+        "icon": "$(pinned)"
+      },
+      {
+        "command": "antigravityNeko.resetOverlayPos",
+        "title": "重置猫娘浮窗位置到右下角",
+        "category": "Antigravity 猫娘观察台",
+        "icon": "$(discard)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "antigravityNeko.openObserver",
+          "when": "view == antigravityNeko.petView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "antigravityNeko.openHeatmap",
+          "when": "view == antigravityNeko.petView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "antigravityNeko.refresh",
+          "when": "view == antigravityNeko.petView",
+          "group": "navigation@3"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Antigravity 猫娘观察台 (Neko Observer)",
+      "properties": {
+        "antigravityNeko.appDataDir": {
+          "type": "string",
+          "default": "",
+          "description": "自定义 Antigravity 数据目录（留空则自动探测 ~/.gemini/antigravity、~/.gemini/antigravity-ide 等）"
+        },
+        "antigravityNeko.pollIntervalMs": {
+          "type": "number",
+          "default": 2000,
+          "minimum": 800,
+          "maximum": 15000,
+          "description": "本地 transcript.jsonl 状态轮询间隔（毫秒）"
+        },
+        "antigravityNeko.showStatusBar": {
+          "type": "boolean",
+          "default": true,
+          "description": "是否在底部状态栏显示紧凑统计胶囊"
+        },
+        "antigravityNeko.statusBarPriority": {
+          "type": "number",
+          "default": 100,
+          "description": "底部状态栏胶囊排序优先级（数值越大越靠左）"
+        },
+        "antigravityNeko.showWaitNotification": {
+          "type": "boolean",
+          "default": true,
+          "description": "当检测到 AI 等待确认、权限审批或提问时，弹出 IDE 通知提醒"
+        },
+        "antigravityNeko.defaultContextWindow": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "手动指定上下文窗口上限 Token 数（0 表示根据模型与历史压缩点自动推断）"
+        },
+        "antigravityNeko.matchWorkspaceFirst": {
+          "type": "boolean",
+          "default": true,
+          "description": "优先关联与当前 IDE 打开的工作区匹配的活跃对话"
+        },
+        "antigravityNeko.enableFloatingOverlay": {
+          "type": "boolean",
+          "default": true,
+          "description": "启动 IDE 时默认开启全屏/全 IDE 透明猫娘浮窗（仅显示透明猫娘图，支持全区域任意拖拽，仅限 Windows）"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.cjs",
+    "package": "node scripts/package-vsix.cjs"
+  }
+}
