@@ -326,6 +326,7 @@ button, input, select {
   display: flex;
   align-items: flex-end;
   justify-content: center;
+  --gn-flip: 1;
 }
 
 .gn-avatar-wrap.is-free-floating {
@@ -333,8 +334,8 @@ button, input, select {
   z-index: 9999;
 }
 
-.gn-avatar-wrap.is-flipped-left .gn-avatar-flip {
-  transform: scaleX(-1);
+.gn-avatar-wrap.is-flipped-left {
+  --gn-flip: -1;
 }
 
 .gn-avatar-btn {
@@ -362,19 +363,23 @@ button, input, select {
   height: 100%;
   position: relative;
   transform-origin: 50% 100%;
-  transition: transform 0.24s cubic-bezier(0.34, 1.56, 0.64, 1);
+  transform: scaleX(var(--gn-flip, 1));
+  transition: transform 0.28s cubic-bezier(0.22, 1.48, 0.36, 1);
+  will-change: transform;
   pointer-events: none;
 }
 
 .gn-avatar-btn.is-pressed .gn-avatar-flip {
-  transform: scaleX(1.07) scaleY(0.86) !important;
-  transition: transform 0.07s ease-out !important;
+  transform: scaleX(calc(1.08 * var(--gn-flip, 1))) scaleY(0.85) translateY(1px) !important;
+  transition: transform 0.075s cubic-bezier(0.22, 1, 0.36, 1) !important;
 }
 
 .gn-avatar-anim {
   width: 100%;
   height: 100%;
   position: relative;
+  transform-origin: 50% 100%;
+  will-change: transform;
   pointer-events: none;
   animation: gnNekoFloat 4.4s ease-in-out infinite;
 }
@@ -384,15 +389,15 @@ button, input, select {
 }
 
 .gn-root[data-pose="xd"] .gn-avatar-anim {
-  animation: gnNekoPoke 0.38s ease-out;
+  animation: gnNekoPoke 0.56s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .gn-root[data-pose="grin"] .gn-avatar-anim {
-  animation: gnNekoGrin 0.55s ease-in-out infinite;
+  animation: gnNekoGrin 0.52s ease-in-out infinite;
 }
 
 .gn-root[data-pose="wait"] .gn-avatar-anim {
-  animation: gnNekoWait 0.9s ease-in-out infinite;
+  animation: gnNekoWait 0.86s ease-in-out infinite;
 }
 
 @keyframes gnNekoFloat {
@@ -407,9 +412,11 @@ button, input, select {
 }
 
 @keyframes gnNekoPoke {
-  0% { transform: scale(1.04, 0.94) rotate(-2deg); }
-  45% { transform: scale(0.97, 1.04) rotate(2deg); }
-  100% { transform: scale(1, 1) rotate(0deg); }
+  0% { transform: translateY(0px) scale(1.06, 0.91) rotate(-2.8deg); }
+  22% { transform: translateY(-3.5px) scale(0.95, 1.06) rotate(2.6deg); }
+  46% { transform: translateY(-1px) scale(1.025, 0.975) rotate(-1.6deg); }
+  70% { transform: translateY(-0.5px) scale(0.99, 1.015) rotate(0.8deg); }
+  100% { transform: translateY(0px) scale(1, 1) rotate(0deg); }
 }
 
 @keyframes gnNekoGrin {
@@ -452,6 +459,7 @@ button, input, select {
   font-size: 13px;
   font-weight: 900;
   pointer-events: none;
+  will-change: transform, opacity;
   animation: gnParticleRise 0.85s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 

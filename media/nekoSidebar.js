@@ -50,6 +50,8 @@
     celebrateTimer: null,
     pokeCombo: 0,
     lastPokeAt: 0,
+    pokeDir: 1,
+    pokeAnim: null,
     bubbleTimer: null,
     bubbleHovered: false,
     bubbleFadeTimer: null,
@@ -590,11 +592,47 @@
 
   function savePrefs(patch) {
     state.prefs = { ...(state.prefs || {}), ...patch };
+    const keys = Object.keys(patch || {});
+    if (keys.length === 1 && keys[0] === 'patCount') {
+      const patsEl = document.getElementById('gn-kv-pats');
+      if (patsEl) patsEl.textContent = `${state.prefs.patCount || 0} 次`;
+      vscode.postMessage({ type: 'savePrefs', patch });
+      return;
+    }
     applyVisualVars();
     renderFrames();
     renderTelemetry();
-    renderSettings();
+    if (state.settingsOpen) renderSettings();
     vscode.postMessage({ type: 'savePrefs', patch });
+  }
+
+  function triggerPokeBounce(isCombo) {
+    const animEl = document.querySelector('.gn-avatar-anim');
+    if (!animEl || typeof animEl.animate !== 'function') return;
+    state.pokeDir = -state.pokeDir;
+    const d = state.pokeDir;
+    try {
+      if (state.pokeAnim) state.pokeAnim.cancel();
+      const keyframes = isCombo
+        ? [
+            { transform: `translateY(0px) scale(1.07, 0.89) rotate(${(-3.2 * d).toFixed(2)}deg)`, offset: 0 },
+            { transform: `translateY(-5px) scale(0.94, 1.07) rotate(${(3.2 * d).toFixed(2)}deg)`, offset: 0.22 },
+            { transform: `translateY(-1px) scale(1.035, 0.965) rotate(${(-2.0 * d).toFixed(2)}deg)`, offset: 0.48 },
+            { transform: `translateY(-2.5px) scale(0.985, 1.02) rotate(${(1.1 * d).toFixed(2)}deg)`, offset: 0.74 },
+            { transform: 'translateY(0px) scale(1, 1) rotate(0deg)', offset: 1 }
+          ]
+        : [
+            { transform: `translateY(0px) scale(1.06, 0.90) rotate(${(-2.8 * d).toFixed(2)}deg)`, offset: 0 },
+            { transform: `translateY(-3.8px) scale(0.95, 1.06) rotate(${(2.6 * d).toFixed(2)}deg)`, offset: 0.24 },
+            { transform: `translateY(-0.8px) scale(1.025, 0.975) rotate(${(-1.6 * d).toFixed(2)}deg)`, offset: 0.50 },
+            { transform: `translateY(-0.5px) scale(0.992, 1.012) rotate(${(0.75 * d).toFixed(2)}deg)`, offset: 0.76 },
+            { transform: 'translateY(0px) scale(1, 1) rotate(0deg)', offset: 1 }
+          ];
+      state.pokeAnim = animEl.animate(keyframes, {
+        duration: isCombo ? 620 : 520,
+        easing: 'cubic-bezier(0.22, 1, 0.36, 1)'
+      });
+    } catch {}
   }
 
   // ---- Interaction Flows ----
@@ -607,7 +645,8 @@
     const nextPats = (state.prefs?.patCount || 0) + 1;
     savePrefs({ patCount: nextPats });
 
-    if (state.pokeCombo >= 3) {
+    const isCombo = state.pokeCombo >= 3;
+    if (isCombo) {
       state.pokeCombo = 0;
       state.pokeUntil = 0;
       state.celebrateUntil = now + 2600;
@@ -642,6 +681,7 @@
     }
 
     renderFrames();
+    triggerPokeBounce(isCombo);
     renderBubble();
   }
 
@@ -914,7 +954,7 @@
       if (msg.prefs) {
         state.prefs = msg.prefs;
         applyVisualVars();
-        renderSettings();
+        if (state.settingsOpen) renderSettings();
       }
       if (msg.customFrameUris) state.customFrameUris = msg.customFrameUris;
       if (msg.customAudioB64 !== undefined) {

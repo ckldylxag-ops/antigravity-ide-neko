@@ -216,14 +216,14 @@ class OverlayController {
       const cur = this.prefsStore.get();
       const next = Math.max(cur.patCount + 1, Number(msg.patCount) || 0);
       const updated = this.prefsStore.save({ patCount: next });
-      if (this.callbacks.onPrefsChanged) this.callbacks.onPrefsChanged(updated);
+      if (this.callbacks.onPrefsChanged) this.callbacks.onPrefsChanged(updated, { skipOverlaySync: true });
       return;
     }
 
     if (msg.event === 'savePrefs' && msg.patch && typeof msg.patch === 'object') {
       const updated = this.prefsStore.save(msg.patch);
       this.sync(this.lastSnapshot);
-      if (this.callbacks.onPrefsChanged) this.callbacks.onPrefsChanged(updated);
+      if (this.callbacks.onPrefsChanged) this.callbacks.onPrefsChanged(updated, { skipOverlaySync: true });
       return;
     }
 

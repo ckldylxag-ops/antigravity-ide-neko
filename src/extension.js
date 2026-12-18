@@ -57,12 +57,12 @@ function activate(context) {
   let sidebarProvider = null;
   let overlay = null;
 
-  function broadcastAll(snap, prefsOverride = null) {
+  function broadcastAll(snap, prefsOverride = null, opts = {}) {
     const s = snap || lastSnapshot || getLatestSnapshot(false);
     const p = prefsOverride || prefsStore.get();
     statusBar.update(s);
     if (sidebarProvider) sidebarProvider.postUpdate(s, p, false, overlay ? overlay.isRunning() : false);
-    if (overlay) overlay.sync(s);
+    if (overlay && !opts.skipOverlaySync) overlay.sync(s);
     if (observerPanel.panel) observerPanel.pushData(false);
   }
 
@@ -70,8 +70,8 @@ function activate(context) {
     onStatusChanged: (running) => {
       if (sidebarProvider) sidebarProvider.postUpdate(lastSnapshot, prefsStore.get(), false, running);
     },
-    onPrefsChanged: (updated) => {
-      broadcastAll(lastSnapshot, updated);
+    onPrefsChanged: (updated, opts = {}) => {
+      broadcastAll(lastSnapshot, updated, opts);
     },
     onCommand: (cmd) => {
       if (cmd === 'openObserver') {

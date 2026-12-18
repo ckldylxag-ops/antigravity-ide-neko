@@ -54,8 +54,10 @@ public class NekoOverlayHost
     };
 
     private readonly int _parentPid;
-    private readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
     private readonly object _stdoutLock = new object();
+    private readonly Queue<Dictionary<string, object>> _stdoutQueue = new Queue<Dictionary<string, object>>();
+    private readonly AutoResetEvent _stdoutSignal = new AutoResetEvent(false);
+    private volatile bool _shuttingDown = false;
     private readonly Random _rng = new Random();
 
     private Application _app;
@@ -69,6 +71,7 @@ public class NekoOverlayHost
     private Border _bubbleCard;
     private StackPanel _bubbleBody;
 
+    private readonly object _bitmapCacheLock = new object();
     private readonly Dictionary<string, BitmapImage> _bitmapCache = new Dictionary<string, BitmapImage>(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _framePaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _soundPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -76,6 +79,40 @@ public class NekoOverlayHost
     private MediaPlayer _pressPlayer;
     private MediaPlayer _releasePlayer;
     private MediaPlayer _alertPlayer;
+    private string _pressLoadedPath = "";
+    private string _releaseLoadedPath = "";
+    private string _alertLoadedPath = "";
+
+    private static readonly SolidColorBrush BrushBubbleBorderNormal = MakeFrozenBrush(167, 139, 250);
+    private static readonly SolidColorBrush BrushBubbleBgAlert = MakeFrozenBrush(255, 251, 235);
+    private static readonly SolidColorBrush BrushBubbleBorderAlert = MakeFrozenBrush(217, 119, 6);
+    private static readonly SolidColorBrush BrushTrackBg = MakeFrozenBrush(65, 148, 163, 184);
+    private static readonly SolidColorBrush BrushCacheFill = MakeFrozenBrush(139, 92, 246);
+    private static readonly SolidColorBrush BrushPctRed = MakeFrozenBrush(239, 68, 68);
+    private static readonly SolidColorBrush BrushPctOrange = MakeFrozenBrush(249, 115, 22);
+    private static readonly SolidColorBrush BrushPctYellow = MakeFrozenBrush(234, 179, 8);
+    private static readonly SolidColorBrush BrushPctGreen = MakeFrozenBrush(16, 185, 129);
+    private static readonly SolidColorBrush BrushTextAlertTitle = MakeFrozenBrush(180, 83, 9);
+    private static readonly SolidColorBrush BrushTextAlertSub = MakeFrozenBrush(120, 53, 15);
+    private static readonly SolidColorBrush BrushTextTurnTitle = MakeFrozenBrush(59, 75, 140);
+    private static readonly SolidColorBrush BrushTextHero = MakeFrozenBrush(15, 23, 42);
+    private static readonly SolidColorBrush BrushTextSub = MakeFrozenBrush(71, 85, 105);
+    private static readonly SolidColorBrush BrushTextHint = MakeFrozenBrush(148, 163, 184);
+    private static readonly SolidColorBrush BrushTextDialogue = MakeFrozenBrush(49, 46, 129);
+
+    private static SolidColorBrush MakeFrozenBrush(byte r, byte g, byte b)
+    {
+        var br = new SolidColorBrush(Color.FromRgb(r, g, b));
+        br.Freeze();
+        return br;
+    }
+
+    private static SolidColorBrush MakeFrozenBrush(byte a, byte r, byte g, byte b)
+    {
+        var br = new SolidColorBrush(Color.FromArgb(a, r, g, b));
+        br.Freeze();
+        return br;
+    }
 
     // Prefs & telemetry state
     private string _skin = "purple";
@@ -104,19 +141,32 @@ public class NekoOverlayHost
     private Dictionary<string, object> _activeWait = null;
     private Dictionary<string, object> _activeTurnSummary = null;
 
-    // Runtime interaction & animation state
+    // Runtime interaction & high-FPS spring animation state
     private bool _isPressed = false;
     private bool _isDragging = false;
     private Point _downLocal;
     private bool _flippedLeft = false;
 
-    private DateTime _pokeUntilUtc = DateTime.MinValue;
-    private DateTime _celebrateUntilUtc = DateTime.MinValue;
-    private DateTime _lastPokeUtc = DateTime.MinValue;
+    private readonly Stopwatch _animClock = Stopwatch.StartNew();
+    private double _pokeUntilSec = -1.0;
+    private double _pokeStartSec = -10.0;
+    private double _celebrateUntilSec = -1.0;
+    private double _lastPokeSec = -10.0;
     private int _pokeCombo = 0;
-    private DateTime _animStartUtc = DateTime.UtcNow;
+    private double _pokeDir = 1.0;
+
+    // Continuous spring-damper channels (framerate-independent)
+    private double _curSx = 1.0, _velSx = 0.0;
+    private double _curSy = 1.0, _velSy = 0.0;
+    private double _curRot = 0.0, _velRot = 0.0;
+    private double _curTy = 0.0, _velTy = 0.0;
+    private double _lastStepSec = 0.0;
+    private double _highFpsUntilSec = 1.0;
+    private bool _highFpsActive = false;
+    private TimeSpan _lastRenderingTime = TimeSpan.MinValue;
 
     private int _bubbleStage = 0; // 0=closed, 1=stats, 2=dialogue, 3=turn-end, 4=review-alert
+    private int _bubbleOpSeq = 0;
     private bool _bubbleHovered = false;
     private string _lastDialogueText = "";
     private string _currentDialogue = "";
@@ -124,7 +174,7 @@ public class NekoOverlayHost
     private string _lastAlertKey = "";
     private bool _isFirstSync = true;
 
-    private DispatcherTimer _animTimer;
+    private DispatcherTimer _idleTimer;
     private DispatcherTimer _bubbleHideTimer;
     private DispatcherTimer _watchdogTimer;
 
@@ -148,9 +198,11 @@ public class NekoOverlayHost
         BuildPetWindow();
         BuildBubbleWindow();
         StartTimers();
+        StartStdoutWriter();
         StartStdinReader();
 
         _petWin.Show();
+        EnterHighFpsMode(1.0);
         EmitEvent(new Dictionary<string, object> { { "event", "ready" } });
 
         _app.Run();
@@ -183,6 +235,16 @@ public class NekoOverlayHost
         tg.Children.Add(_rotateTransform);
         tg.Children.Add(_translateTransform);
 
+        var petShadow = new DropShadowEffect
+        {
+            Color = Color.FromRgb(15, 13, 38),
+            BlurRadius = 12,
+            ShadowDepth = 3,
+            Opacity = 0.30,
+            RenderingBias = RenderingBias.Performance
+        };
+        petShadow.Freeze();
+
         _petImage = new Image
         {
             Stretch = Stretch.Uniform,
@@ -191,13 +253,7 @@ public class NekoOverlayHost
             RenderTransformOrigin = new Point(0.5, 1.0),
             RenderTransform = tg,
             Cursor = Cursors.Hand,
-            Effect = new DropShadowEffect
-            {
-                Color = Color.FromRgb(15, 13, 38),
-                BlurRadius = 12,
-                ShadowDepth = 3,
-                Opacity = 0.30
-            }
+            Effect = petShadow
         };
         RenderOptions.SetBitmapScalingMode(_petImage, BitmapScalingMode.HighQuality);
 
@@ -216,6 +272,14 @@ public class NekoOverlayHost
         _petWin.MouseLeftButtonDown += OnPetMouseDown;
         _petWin.MouseMove += OnPetMouseMove;
         _petWin.MouseLeftButtonUp += OnPetMouseUp;
+        _petWin.LostMouseCapture += (s, e) =>
+        {
+            if (_isPressed && !_isDragging)
+            {
+                _isPressed = false;
+                EnterHighFpsMode(0.8);
+            }
+        };
     }
 
     private ContextMenu BuildContextMenu()
@@ -276,10 +340,20 @@ public class NekoOverlayHost
             VerticalAlignment = VerticalAlignment.Center
         };
 
+        var bubbleShadow = new DropShadowEffect
+        {
+            Color = Color.FromRgb(15, 23, 42),
+            BlurRadius = 14,
+            ShadowDepth = 4,
+            Opacity = 0.25,
+            RenderingBias = RenderingBias.Performance
+        };
+        bubbleShadow.Freeze();
+
         _bubbleCard = new Border
         {
             Background = Brushes.White,
-            BorderBrush = new SolidColorBrush(Color.FromRgb(167, 139, 250)),
+            BorderBrush = BrushBubbleBorderNormal,
             BorderThickness = new Thickness(2.2),
             CornerRadius = new CornerRadius(24),
             Padding = new Thickness(14, 10, 14, 10),
@@ -288,13 +362,7 @@ public class NekoOverlayHost
             MaxWidth = 260,
             Cursor = Cursors.Hand,
             Child = _bubbleBody,
-            Effect = new DropShadowEffect
-            {
-                Color = Color.FromRgb(15, 23, 42),
-                BlurRadius = 14,
-                ShadowDepth = 4,
-                Opacity = 0.25
-            }
+            Effect = bubbleShadow
         };
 
         _bubbleWin.Content = _bubbleCard;
@@ -323,9 +391,18 @@ public class NekoOverlayHost
 
     private void StartTimers()
     {
-        _animTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
-        _animTimer.Tick += (s, e) => StepAnimation();
-        _animTimer.Start();
+        // Calm idle fallback timer; switches immediately to vsync CompositionTarget.Rendering on any click/active pose
+        _idleTimer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(33) };
+        _idleTimer.Tick += (s, e) =>
+        {
+            double nowSec = _animClock.Elapsed.TotalSeconds;
+            string pose = GetEffectivePose(nowSec);
+            if (_isPressed || _isDragging || pose != "idle" || nowSec < _highFpsUntilSec || !IsSpringSettled(nowSec, pose))
+            {
+                EnterHighFpsMode(0.6);
+            }
+            StepAnimation(nowSec);
+        };
 
         _bubbleHideTimer = new DispatcherTimer();
         _bubbleHideTimer.Tick += (s, e) =>
@@ -359,18 +436,94 @@ public class NekoOverlayHost
         _watchdogTimer.Start();
     }
 
+    private void EnterHighFpsMode(double holdSec)
+    {
+        double nowSec = _animClock.Elapsed.TotalSeconds;
+        double targetUntil = nowSec + holdSec;
+        if (targetUntil > _highFpsUntilSec) _highFpsUntilSec = targetUntil;
+        if (!_highFpsActive && !_shuttingDown)
+        {
+            _highFpsActive = true;
+            _lastStepSec = nowSec;
+            _lastRenderingTime = TimeSpan.MinValue;
+            if (_idleTimer != null) _idleTimer.Stop();
+            CompositionTarget.Rendering += OnCompositionRendering;
+        }
+    }
+
+    private void LeaveHighFpsMode()
+    {
+        if (_highFpsActive)
+        {
+            _highFpsActive = false;
+            CompositionTarget.Rendering -= OnCompositionRendering;
+            if (!_shuttingDown && _idleTimer != null) _idleTimer.Start();
+        }
+    }
+
+    private void OnCompositionRendering(object sender, EventArgs e)
+    {
+        var re = e as RenderingEventArgs;
+        if (re != null)
+        {
+            if (re.RenderingTime == _lastRenderingTime) return;
+            _lastRenderingTime = re.RenderingTime;
+        }
+        double nowSec = _animClock.Elapsed.TotalSeconds;
+        string pose = StepAnimation(nowSec);
+
+        if (!_isPressed && !_isDragging && pose == "idle" && nowSec >= _highFpsUntilSec && IsSpringSettled(nowSec, pose))
+        {
+            LeaveHighFpsMode();
+        }
+    }
+
+    private void StartStdoutWriter()
+    {
+        var t = new Thread(() =>
+        {
+            var writerJson = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
+            while (!_shuttingDown)
+            {
+                _stdoutSignal.WaitOne(250);
+                while (true)
+                {
+                    Dictionary<string, object> item = null;
+                    lock (_stdoutLock)
+                    {
+                        if (_stdoutQueue.Count > 0) item = _stdoutQueue.Dequeue();
+                    }
+                    if (item == null) break;
+                    try
+                    {
+                        Console.Out.WriteLine(writerJson.Serialize(item));
+                        Console.Out.Flush();
+                    }
+                    catch { }
+                }
+            }
+        })
+        { IsBackground = true };
+        t.Start();
+    }
+
     private void StartStdinReader()
     {
         var t = new Thread(() =>
         {
+            var readerJson = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
             try
             {
                 string line;
                 while ((line = Console.In.ReadLine()) != null)
                 {
                     if (string.IsNullOrWhiteSpace(line)) continue;
-                    string captured = line;
-                    _app.Dispatcher.BeginInvoke(new Action(() => HandleIncomingJson(captured)));
+                    Dictionary<string, object> parsed = null;
+                    try { parsed = readerJson.Deserialize<Dictionary<string, object>>(line); }
+                    catch { continue; }
+                    if (parsed == null) continue;
+                    var captured = parsed;
+                    _app.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => HandleIncomingMessage(captured)));
                 }
             }
             catch { }
@@ -385,7 +538,10 @@ public class NekoOverlayHost
 
     private void ShutdownSafe()
     {
-        try { if (_animTimer != null) _animTimer.Stop(); } catch { }
+        _shuttingDown = true;
+        try { _stdoutSignal.Set(); } catch { }
+        try { LeaveHighFpsMode(); } catch { }
+        try { if (_idleTimer != null) _idleTimer.Stop(); } catch { }
         try { if (_bubbleHideTimer != null) _bubbleHideTimer.Stop(); } catch { }
         try { if (_watchdogTimer != null) _watchdogTimer.Stop(); } catch { }
         try { if (_bubbleWin != null) _bubbleWin.Close(); } catch { }
@@ -401,8 +557,9 @@ public class NekoOverlayHost
         _isPressed = true;
         _isDragging = false;
         _petWin.CaptureMouse();
+        EnterHighFpsMode(1.2);
         PlayPokeSound("press");
-        StepAnimation();
+        StepAnimation(_animClock.Elapsed.TotalSeconds);
         e.Handled = true;
     }
 
@@ -413,6 +570,7 @@ public class NekoOverlayHost
         {
             _isPressed = false;
             try { _petWin.ReleaseMouseCapture(); } catch { }
+            EnterHighFpsMode(0.8);
             return;
         }
         var p = e.GetPosition(_petWin);
@@ -421,7 +579,8 @@ public class NekoOverlayHost
             _isDragging = true;
             _isPressed = false;
             try { _petWin.ReleaseMouseCapture(); } catch { }
-            StepAnimation();
+            EnterHighFpsMode(0.8);
+            StepAnimation(_animClock.Elapsed.TotalSeconds);
 
             bool wasBubbleOpen = _bubbleStage > 0;
             if (wasBubbleOpen) _bubbleWin.Hide();
@@ -431,6 +590,7 @@ public class NekoOverlayHost
             _isDragging = false;
             ClampPetPosition();
             UpdateFlipState();
+            EnterHighFpsMode(0.8);
             EmitEvent(new Dictionary<string, object>
             {
                 { "event", "moved" },
@@ -491,41 +651,70 @@ public class NekoOverlayHost
 
     private void OnPatClick()
     {
-        var now = DateTime.UtcNow;
-        if ((now - _lastPokeUtc).TotalMilliseconds < 1100) _pokeCombo++;
+        double nowSec = _animClock.Elapsed.TotalSeconds;
+        if ((nowSec - _lastPokeSec) < 1.1) _pokeCombo++;
         else _pokeCombo = 1;
-        _lastPokeUtc = now;
+        _lastPokeSec = nowSec;
 
         _patCount++;
         EmitEvent(new Dictionary<string, object> { { "event", "pat" }, { "patCount", _patCount } });
 
-        if (_pokeCombo >= 3)
+        // Alternate wobble direction and inject elastic spring rebound impulse immediately
+        _pokeDir = -_pokeDir;
+        _pokeStartSec = nowSec;
+
+        bool isCombo = _pokeCombo >= 3;
+        if (isCombo)
         {
             _pokeCombo = 0;
-            _pokeUntilUtc = DateTime.MinValue;
-            _celebrateUntilUtc = now.AddMilliseconds(2600);
+            _pokeUntilSec = -1.0;
+            _celebrateUntilSec = nowSec + 2.6;
+            _velSx -= 1.65;
+            _velSy += 2.35;
+            _velRot += 55.0 * _pokeDir;
+            _velTy -= 72.0;
             PlaySoundKey("combo_chime");
+            EnterHighFpsMode(3.2);
         }
         else
         {
-            _pokeUntilUtc = now.AddMilliseconds(1150);
+            _pokeUntilSec = nowSec + 1.15;
+            _velSx -= 1.35;
+            _velSy += 1.95;
+            _velRot += 44.0 * _pokeDir;
+            _velTy -= 56.0;
+            EnterHighFpsMode(1.8);
         }
 
+        // Advance visual frame & spring immediately BEFORE bubble layout work
+        StepAnimation(nowSec);
+
+        // Defer bubble layout/show to Background priority so the click rebound renders at full vsync FPS with zero hitch
+        int nextStage;
+        int nextHideMs = _bubbleAutoHideSec * 1000;
         if (_bubbleStage == 1)
         {
             _currentDialogue = PickNextDialogue();
-            ShowBubble(2, _bubbleAutoHideSec * 1000);
+            nextStage = 2;
         }
         else if (_bubbleStage == 2)
         {
-            CloseBubble();
+            nextStage = 0;
+            nextHideMs = 0;
         }
         else
         {
-            ShowBubble(1, _bubbleAutoHideSec * 1000);
+            nextStage = 1;
         }
 
-        StepAnimation();
+        _bubbleStage = nextStage;
+        int seq = ++_bubbleOpSeq;
+        _app.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            if (seq != _bubbleOpSeq || _shuttingDown) return;
+            if (nextStage == 0) CloseBubble();
+            else ShowBubble(nextStage, nextHideMs);
+        }));
     }
 
     private void OnBubbleClick()
@@ -541,69 +730,134 @@ public class NekoOverlayHost
         }
     }
 
-    // ---- Pose & Animation ----
-    private string GetEffectivePose()
+    // ---- Pose & High-FPS Spring Animation ----
+    private string GetEffectivePose(double nowSec)
     {
-        var now = DateTime.UtcNow;
-        if (_pokeUntilUtc > now) return "xd";
-        if (_celebrateUntilUtc > now) return "grin";
+        if (_pokeUntilSec > nowSec) return "xd";
+        if (_celebrateUntilSec > nowSec) return "grin";
         return string.IsNullOrEmpty(_basePose) ? "idle" : _basePose;
     }
 
-    private void StepAnimation()
+    private void ComputePoseTargets(double nowSec, string pose, out double targetSx, out double targetSy, out double targetRot, out double targetTy)
     {
-        string pose = GetEffectivePose();
-        UpdateDisplayedFrame(pose);
-
-        double flip = _flippedLeft ? -1.0 : 1.0;
         if (_isPressed)
         {
-            _scaleTransform.ScaleX = 1.07 * flip;
-            _scaleTransform.ScaleY = 0.86;
-            _rotateTransform.Angle = 0;
-            _translateTransform.Y = 0;
+            targetSx = 1.08;
+            targetSy = 0.85;
+            targetRot = 0.0;
+            targetTy = 0.8;
             return;
         }
 
-        double t = (DateTime.UtcNow - _animStartUtc).TotalSeconds;
-        double sx = 1.0, sy = 1.0, rot = 0.0, ty = 0.0;
+        targetSx = 1.0;
+        targetSy = 1.0;
+        targetRot = 0.0;
+        targetTy = 0.0;
 
         if (pose == "eat")
         {
-            double s = Math.Sin(t * (2.0 * Math.PI / 0.68));
-            ty = -1.5 * s;
-            sx = 1.0 + 0.015 * (-s);
-            sy = 1.0 + 0.015 * s;
+            double s = Math.Sin(nowSec * (2.0 * Math.PI / 0.66));
+            targetTy = -1.6 * s;
+            targetSx = 1.0 + 0.018 * (-s);
+            targetSy = 1.0 + 0.018 * s;
         }
         else if (pose == "wait")
         {
-            double s = Math.Sin(t * (2.0 * Math.PI / 0.9));
-            ty = -3.0 * Math.Abs(s);
-            rot = 1.6 * s;
+            double s = Math.Sin(nowSec * (2.0 * Math.PI / 0.86));
+            targetTy = -3.0 * Math.Abs(s);
+            targetRot = 1.7 * s;
         }
         else if (pose == "grin")
         {
-            double s = Math.Sin(t * (2.0 * Math.PI / 0.55));
-            ty = -2.5 * Math.Abs(s);
-            rot = 1.4 * s;
+            double s = Math.Sin(nowSec * (2.0 * Math.PI / 0.52));
+            double absS = Math.Abs(s);
+            targetTy = -2.8 * absS;
+            targetSx = 1.0 - 0.016 * absS;
+            targetSy = 1.0 + 0.020 * absS;
+            targetRot = 1.6 * s;
         }
         else if (pose == "xd")
         {
-            double s = Math.Sin(t * (2.0 * Math.PI / 0.36));
-            sx = 1.0 + 0.03 * s;
-            sy = 1.0 - 0.03 * s;
-            rot = 2.0 * s;
+            double pt = Math.Max(0.0, nowSec - _pokeStartSec);
+            double env = Math.Exp(-pt * 2.2);
+            double s = Math.Sin(pt * (2.0 * Math.PI / 0.34)) * _pokeDir;
+            targetSx = 1.0 + 0.028 * s * env;
+            targetSy = 1.0 - 0.028 * s * env;
+            targetRot = 2.4 * s * env;
+            targetTy = -1.6 * Math.Abs(s) * env;
         }
         else
         {
-            double s = Math.Sin(t * (2.0 * Math.PI / 4.4));
-            ty = -2.2 * (0.5 + 0.5 * s);
+            double s = Math.Sin(nowSec * (2.0 * Math.PI / 4.4));
+            targetTy = -2.2 * (0.5 + 0.5 * s);
+            targetSx = 1.0 + 0.004 * (-s);
+            targetSy = 1.0 + 0.004 * s;
+        }
+    }
+
+    private bool IsSpringSettled(double nowSec, string pose)
+    {
+        double tsx, tsy, trot, tty;
+        ComputePoseTargets(nowSec, pose, out tsx, out tsy, out trot, out tty);
+        return Math.Abs(_curSx - tsx) < 0.0008 && Math.Abs(_velSx) < 0.004
+            && Math.Abs(_curSy - tsy) < 0.0008 && Math.Abs(_velSy) < 0.004
+            && Math.Abs(_curRot - trot) < 0.04 && Math.Abs(_velRot) < 0.08
+            && Math.Abs(_curTy - tty) < 0.04 && Math.Abs(_velTy) < 0.08;
+    }
+
+    private static void StepSpring(ref double x, ref double v, double target, double stiffness, double damping, double dt)
+    {
+        const double maxSub = 1.0 / 240.0;
+        double rem = dt;
+        while (rem > 1e-6)
+        {
+            double h = rem > maxSub ? maxSub : rem;
+            double a = (target - x) * stiffness - v * damping;
+            v += a * h;
+            x += v * h;
+            rem -= h;
+        }
+    }
+
+    private string StepAnimation(double nowSec)
+    {
+        double dt = nowSec - _lastStepSec;
+        if (dt < 0.0) dt = 0.0;
+        if (dt > 0.05) dt = 0.05;
+        _lastStepSec = nowSec;
+
+        string pose = GetEffectivePose(nowSec);
+        UpdateDisplayedFrame(pose);
+
+        double tsx, tsy, trot, tty;
+        ComputePoseTargets(nowSec, pose, out tsx, out tsy, out trot, out tty);
+
+        if (dt > 1e-6)
+        {
+            double kScale = _isPressed ? 540.0 : 290.0;
+            double cScale = _isPressed ? 39.0 : 16.5;
+            double kRot = _isPressed ? 420.0 : 250.0;
+            double cRot = _isPressed ? 34.0 : 14.5;
+            double kTy = _isPressed ? 440.0 : 270.0;
+            double cTy = _isPressed ? 35.0 : 17.5;
+
+            StepSpring(ref _curSx, ref _velSx, tsx, kScale, cScale, dt);
+            StepSpring(ref _curSy, ref _velSy, tsy, kScale, cScale, dt);
+            StepSpring(ref _curRot, ref _velRot, trot, kRot, cRot, dt);
+            StepSpring(ref _curTy, ref _velTy, tty, kTy, cTy, dt);
         }
 
-        _scaleTransform.ScaleX = sx * flip;
-        _scaleTransform.ScaleY = sy;
-        _rotateTransform.Angle = rot;
-        _translateTransform.Y = ty;
+        double flip = _flippedLeft ? -1.0 : 1.0;
+        double appliedSx = Math.Max(0.86, Math.Min(1.09, _curSx));
+        double appliedSy = Math.Max(0.83, Math.Min(1.06, _curSy));
+        double appliedRot = Math.Max(-5.5, Math.Min(5.5, _curRot));
+        double appliedTy = Math.Max(-5.0, Math.Min(2.0, _curTy));
+
+        _scaleTransform.ScaleX = appliedSx * flip;
+        _scaleTransform.ScaleY = appliedSy;
+        _rotateTransform.Angle = appliedRot;
+        _translateTransform.Y = appliedTy;
+        return pose;
     }
 
     private void UpdateDisplayedFrame(string pose)
@@ -626,9 +880,13 @@ public class NekoOverlayHost
 
     private BitmapImage LoadBitmap(string fp)
     {
-        if (string.IsNullOrEmpty(fp) || !File.Exists(fp)) return null;
+        if (string.IsNullOrEmpty(fp)) return null;
         BitmapImage cached;
-        if (_bitmapCache.TryGetValue(fp, out cached)) return cached;
+        lock (_bitmapCacheLock)
+        {
+            if (_bitmapCache.TryGetValue(fp, out cached)) return cached;
+        }
+        if (!File.Exists(fp)) return null;
         try
         {
             var bmp = new BitmapImage();
@@ -637,7 +895,10 @@ public class NekoOverlayHost
             bmp.CacheOption = BitmapCacheOption.OnLoad;
             bmp.EndInit();
             bmp.Freeze();
-            _bitmapCache[fp] = bmp;
+            lock (_bitmapCacheLock)
+            {
+                _bitmapCache[fp] = bmp;
+            }
             return bmp;
         }
         catch
@@ -646,12 +907,25 @@ public class NekoOverlayHost
         }
     }
 
+    private void PreloadFramesAsync(List<string> paths)
+    {
+        if (paths == null || paths.Count == 0) return;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            foreach (var fp in paths)
+            {
+                if (_shuttingDown) return;
+                LoadBitmap(fp);
+            }
+        });
+    }
+
     // ---- Bubble Rendering ----
     private void CloseBubble()
     {
         _bubbleStage = 0;
         _bubbleHideTimer.Stop();
-        _bubbleWin.Hide();
+        if (_bubbleWin.IsVisible) _bubbleWin.Hide();
     }
 
     private void ShowBubble(int stage, int autoHideMs)
@@ -671,8 +945,11 @@ public class NekoOverlayHost
 
     private void PositionAndShowBubble()
     {
-        _bubbleWin.UpdateLayout();
-        if (!_bubbleWin.IsVisible) _bubbleWin.Show();
+        bool wasVisible = _bubbleWin.IsVisible;
+        if (!wasVisible)
+        {
+            _bubbleWin.Show();
+        }
         _bubbleWin.UpdateLayout();
 
         double bw = _bubbleWin.ActualWidth > 10 ? _bubbleWin.ActualWidth : 230;
@@ -703,19 +980,19 @@ public class NekoOverlayHost
 
         if (_bubbleStage == 4 && _activeWait != null)
         {
-            _bubbleCard.Background = new SolidColorBrush(Color.FromRgb(255, 251, 235));
-            _bubbleCard.BorderBrush = new SolidColorBrush(Color.FromRgb(217, 119, 6));
+            _bubbleCard.Background = BrushBubbleBgAlert;
+            _bubbleCard.BorderBrush = BrushBubbleBorderAlert;
             _bubbleCard.Cursor = Cursors.Arrow;
             string proj = GetStr(_activeWait, "projectName", "Antigravity");
             string lbl = GetStr(_activeWait, "label", "请求主人确认");
-            _bubbleBody.Children.Add(MakeText("⚠️ 需要主人处理", 11 * fs, true, Color.FromRgb(180, 83, 9)));
-            _bubbleBody.Children.Add(MakeText("【" + proj + "】请求确认啦！", 13 * fs, true, Color.FromRgb(180, 83, 9)));
-            _bubbleBody.Children.Add(MakeText(lbl, 10.5 * fs, false, Color.FromRgb(120, 53, 15)));
+            _bubbleBody.Children.Add(MakeText("⚠️ 需要主人处理", 11 * fs, true, BrushTextAlertTitle));
+            _bubbleBody.Children.Add(MakeText("【" + proj + "】请求确认啦！", 13 * fs, true, BrushTextAlertTitle));
+            _bubbleBody.Children.Add(MakeText(lbl, 10.5 * fs, false, BrushTextAlertSub));
             return;
         }
 
         _bubbleCard.Background = Brushes.White;
-        _bubbleCard.BorderBrush = new SolidColorBrush(Color.FromRgb(167, 139, 250));
+        _bubbleCard.BorderBrush = BrushBubbleBorderNormal;
         _bubbleCard.Cursor = Cursors.Hand;
 
         if (_bubbleStage == 3 && _activeTurnSummary != null)
@@ -724,21 +1001,21 @@ public class NekoOverlayHost
             double ctxPct = GetDbl(_activeData, "contextPct", 0);
             double cachePct = GetDbl(_activeTurnSummary, "cacheHitPct", 0);
             double dur = GetDbl(_activeTurnSummary, "durationSec", 0);
-            _bubbleBody.Children.Add(MakeText("✨ 本轮对话完成", 11 * fs, true, Color.FromRgb(59, 75, 140)));
-            _bubbleBody.Children.Add(MakeText("+" + delta, 19 * fs, true, Color.FromRgb(15, 23, 42)));
-            _bubbleBody.Children.Add(MakeText("上下文 " + ctxPct + "% · 缓存 " + cachePct + "% · " + dur + "s", 10 * fs, false, Color.FromRgb(71, 85, 105)));
-            _bubbleBody.Children.Add(MakeText("点击关闭 · 10秒自动收起", 9 * fs, false, Color.FromRgb(148, 163, 184)));
+            _bubbleBody.Children.Add(MakeText("✨ 本轮对话完成", 11 * fs, true, BrushTextTurnTitle));
+            _bubbleBody.Children.Add(MakeText("+" + delta, 19 * fs, true, BrushTextHero));
+            _bubbleBody.Children.Add(MakeText("上下文 " + ctxPct + "% · 缓存 " + cachePct + "% · " + dur + "s", 10 * fs, false, BrushTextSub));
+            _bubbleBody.Children.Add(MakeText("点击关闭 · 10秒自动收起", 9 * fs, false, BrushTextHint));
             return;
         }
 
         if (_bubbleStage == 2)
         {
             string line = string.IsNullOrEmpty(_currentDialogue) ? PickNextDialogue() : _currentDialogue;
-            var tb = MakeText(line, 12.5 * fs, true, Color.FromRgb(49, 46, 129));
+            var tb = MakeText(line, 12.5 * fs, true, BrushTextDialogue);
             tb.TextWrapping = TextWrapping.Wrap;
             tb.MaxWidth = 220 * _bubbleScale;
             _bubbleBody.Children.Add(tb);
-            _bubbleBody.Children.Add(MakeText("再点一次收起气泡", 9 * fs, false, Color.FromRgb(148, 163, 184)));
+            _bubbleBody.Children.Add(MakeText("再点一次收起气泡", 9 * fs, false, BrushTextHint));
             return;
         }
 
@@ -752,19 +1029,19 @@ public class NekoOverlayHost
         string tToday = FmtTokens(GetDbl(_rollingData, "tokensToday", 0));
 
         _bubbleBody.Children.Add(MakeBarRow("上下文", cPct + "% (" + cUsed + "/" + cMax + ")", cPct, PctBrush(cPct), fs));
-        _bubbleBody.Children.Add(MakeBarRow("缓存命中", hPct + "% · " + tot, hPct, new SolidColorBrush(Color.FromRgb(139, 92, 246)), fs));
-        _bubbleBody.Children.Add(MakeText("5h " + t5h + " · 今日 " + tToday, 10 * fs, false, Color.FromRgb(71, 85, 105)));
-        _bubbleBody.Children.Add(MakeText("再摸头看台词 →", 9 * fs, false, Color.FromRgb(148, 163, 184)));
+        _bubbleBody.Children.Add(MakeBarRow("缓存命中", hPct + "% · " + tot, hPct, BrushCacheFill, fs));
+        _bubbleBody.Children.Add(MakeText("5h " + t5h + " · 今日 " + tToday, 10 * fs, false, BrushTextSub));
+        _bubbleBody.Children.Add(MakeText("再摸头看台词 →", 9 * fs, false, BrushTextHint));
     }
 
-    private TextBlock MakeText(string text, double fontSize, bool bold, Color color)
+    private TextBlock MakeText(string text, double fontSize, bool bold, Brush foreground)
     {
         return new TextBlock
         {
             Text = text,
             FontSize = fontSize,
             FontWeight = bold ? FontWeights.Bold : FontWeights.SemiBold,
-            Foreground = new SolidColorBrush(color),
+            Foreground = foreground,
             TextAlignment = TextAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Center,
             Margin = new Thickness(0, 1, 0, 1)
@@ -788,7 +1065,7 @@ public class NekoOverlayHost
         {
             Height = 6 * _bubbleScale,
             CornerRadius = new CornerRadius(3),
-            Background = new SolidColorBrush(Color.FromArgb(65, 148, 163, 184)),
+            Background = BrushTrackBg,
             Margin = new Thickness(0, 2, 0, 0),
             ClipToBounds = true
         };
@@ -806,10 +1083,10 @@ public class NekoOverlayHost
 
     private Brush PctBrush(double pct)
     {
-        if (pct >= 90) return new SolidColorBrush(Color.FromRgb(239, 68, 68));
-        if (pct >= 78) return new SolidColorBrush(Color.FromRgb(249, 115, 22));
-        if (pct >= 62) return new SolidColorBrush(Color.FromRgb(234, 179, 8));
-        return new SolidColorBrush(Color.FromRgb(16, 185, 129));
+        if (pct >= 90) return BrushPctRed;
+        if (pct >= 78) return BrushPctOrange;
+        if (pct >= 62) return BrushPctYellow;
+        return BrushPctGreen;
     }
 
     private string PickNextDialogue()
@@ -849,13 +1126,45 @@ public class NekoOverlayHost
         }, RegexOptions.IgnoreCase);
     }
 
-    // ---- Audio ----
+    // ---- Audio (Pre-opened MediaPlayer reuse for 0ms click latency) ----
+    private void PreloadActiveSounds()
+    {
+        try
+        {
+            if (_soundSet == "custom" && !string.IsNullOrEmpty(_customAudioPath) && File.Exists(_customAudioPath))
+            {
+                EnsureMediaLoaded(_releasePlayer, ref _releaseLoadedPath, _customAudioPath);
+                return;
+            }
+            string activeSet = (_soundSet == "nya" || _soundSet == "duck") ? _soundSet : "boing";
+            string pressFp, releaseFp;
+            if (_soundPaths.TryGetValue(activeSet + "_press", out pressFp) && File.Exists(pressFp))
+            {
+                EnsureMediaLoaded(_pressPlayer, ref _pressLoadedPath, pressFp);
+            }
+            if (_soundPaths.TryGetValue(activeSet + "_release", out releaseFp) && File.Exists(releaseFp))
+            {
+                EnsureMediaLoaded(_releasePlayer, ref _releaseLoadedPath, releaseFp);
+            }
+        }
+        catch { }
+    }
+
+    private void EnsureMediaLoaded(MediaPlayer player, ref string loadedPath, string fp)
+    {
+        if (player == null || string.IsNullOrEmpty(fp)) return;
+        if (string.Equals(loadedPath, fp, StringComparison.OrdinalIgnoreCase)) return;
+        player.Stop();
+        player.Open(new Uri(fp, UriKind.Absolute));
+        loadedPath = fp;
+    }
+
     private void PlayPokeSound(string phase)
     {
         if (!_soundEnabled || _volume <= 0.001) return;
         if (_soundSet == "custom" && !string.IsNullOrEmpty(_customAudioPath) && File.Exists(_customAudioPath))
         {
-            if (phase == "release") PlayFile(_releasePlayer, _customAudioPath);
+            if (phase == "release") PlayFile(_releasePlayer, ref _releaseLoadedPath, _customAudioPath);
             return;
         }
         string activeSet = (_soundSet == "nya" || _soundSet == "duck") ? _soundSet : "boing";
@@ -863,7 +1172,8 @@ public class NekoOverlayHost
         string fp;
         if (_soundPaths.TryGetValue(key, out fp) && File.Exists(fp))
         {
-            PlayFile(phase == "press" ? _pressPlayer : _releasePlayer, fp);
+            if (phase == "press") PlayFile(_pressPlayer, ref _pressLoadedPath, fp);
+            else PlayFile(_releasePlayer, ref _releaseLoadedPath, fp);
         }
     }
 
@@ -873,28 +1183,39 @@ public class NekoOverlayHost
         string fp;
         if (_soundPaths.TryGetValue(key, out fp) && File.Exists(fp))
         {
-            PlayFile(_alertPlayer, fp);
+            PlayFile(_alertPlayer, ref _alertLoadedPath, fp);
         }
     }
 
-    private void PlayFile(MediaPlayer player, string fp)
+    private void PlayFile(MediaPlayer player, ref string loadedPath, string fp)
     {
         try
         {
-            player.Stop();
-            player.Open(new Uri(fp, UriKind.Absolute));
-            player.Volume = Math.Max(0.0, Math.Min(1.0, _volume));
+            if (player == null || string.IsNullOrEmpty(fp)) return;
+            double vol = Math.Max(0.0, Math.Min(1.0, _volume));
+            if (!string.Equals(loadedPath, fp, StringComparison.OrdinalIgnoreCase))
+            {
+                player.Stop();
+                player.Open(new Uri(fp, UriKind.Absolute));
+                loadedPath = fp;
+            }
+            else
+            {
+                player.Stop();
+                player.Position = TimeSpan.Zero;
+            }
+            player.Volume = vol;
             player.Play();
         }
-        catch { }
+        catch
+        {
+            loadedPath = "";
+        }
     }
 
     // ---- Incoming JSON Sync ----
-    private void HandleIncomingJson(string line)
+    private void HandleIncomingMessage(Dictionary<string, object> msg)
     {
-        Dictionary<string, object> msg;
-        try { msg = _json.Deserialize<Dictionary<string, object>>(line); }
-        catch { return; }
         if (msg == null) return;
 
         string type = GetStr(msg, "type", "");
@@ -913,11 +1234,18 @@ public class NekoOverlayHost
         var frames = GetDict(msg, "frames");
         if (frames != null)
         {
+            var preloadList = new List<string>();
             _framePaths.Clear();
             foreach (var kv in frames)
             {
-                if (kv.Value != null) _framePaths[kv.Key] = kv.Value.ToString();
+                if (kv.Value != null)
+                {
+                    string p = kv.Value.ToString();
+                    _framePaths[kv.Key] = p;
+                    if (!string.IsNullOrEmpty(p)) preloadList.Add(p);
+                }
             }
+            PreloadFramesAsync(preloadList);
         }
 
         var sounds = GetDict(msg, "sounds");
@@ -991,9 +1319,12 @@ public class NekoOverlayHost
             }
         }
 
+        _app.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(PreloadActiveSounds));
+
         var snap = GetDict(msg, "snapshot");
         if (snap != null)
         {
+            string prevBasePose = _basePose;
             _basePose = GetStr(snap, "pose", "idle");
             _activeData = GetDict(snap, "active");
             _rollingData = GetDict(snap, "rolling");
@@ -1026,10 +1357,19 @@ public class NekoOverlayHost
                 {
                     _lastTurnKey = tk;
                     _activeTurnSummary = turn;
-                    if (_completionEasterEgg) _celebrateUntilUtc = DateTime.UtcNow.AddMilliseconds(2600);
+                    if (_completionEasterEgg)
+                    {
+                        _celebrateUntilSec = _animClock.Elapsed.TotalSeconds + 2.6;
+                        EnterHighFpsMode(3.0);
+                    }
                     if (_completionSound) PlaySoundKey("combo_chime");
                     if (_turnCostBubble) ShowBubble(3, 10000);
                 }
+            }
+
+            if (_basePose != "idle" || _basePose != prevBasePose)
+            {
+                EnterHighFpsMode(0.8);
             }
 
             if (_bubbleStage == 1)
@@ -1039,21 +1379,18 @@ public class NekoOverlayHost
             _isFirstSync = false;
         }
 
-        StepAnimation();
+        StepAnimation(_animClock.Elapsed.TotalSeconds);
     }
 
-    // ---- Stdout Emitter & JSON Helpers ----
+    // ---- Stdout Emitter (Async queue so UI thread never blocks on pipe I/O) ----
     private void EmitEvent(Dictionary<string, object> payload)
     {
+        if (_shuttingDown || payload == null) return;
         lock (_stdoutLock)
         {
-            try
-            {
-                Console.Out.WriteLine(_json.Serialize(payload));
-                Console.Out.Flush();
-            }
-            catch { }
+            _stdoutQueue.Enqueue(payload);
         }
+        _stdoutSignal.Set();
     }
 
     private void EmitCommand(string cmd)
