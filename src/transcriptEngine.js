@@ -1184,9 +1184,9 @@ class TranscriptEngine {
     return dirs;
   }
 
-  matchesCurrentWorkspace(entry) {
-    if (!entry || !this.workspaceFolders.length || !entry.workspacePaths.length) return false;
-    const wsNorms = this.workspaceFolders.map(normalizePathKey).filter(Boolean);
+  matchesWorkspaceList(entry, folders) {
+    if (!entry || !Array.isArray(folders) || !folders.length || !entry.workspacePaths.length) return false;
+    const wsNorms = folders.map(normalizePathKey).filter(Boolean);
     for (const p of entry.workspacePaths) {
       for (const ws of wsNorms) {
         if (p === ws || p.startsWith(`${ws}/`)) return true;
@@ -1195,9 +1195,14 @@ class TranscriptEngine {
     return false;
   }
 
-  inferProjectName(entry) {
+  matchesCurrentWorkspace(entry) {
+    return this.matchesWorkspaceList(entry, this.workspaceFolders);
+  }
+
+  inferProjectName(entry, foldersOverride = null) {
     if (!entry) return 'Antigravity';
-    const wsNorms = this.workspaceFolders.map((w) => ({ raw: w, norm: normalizePathKey(w) })).filter((w) => w.norm);
+    const folders = Array.isArray(foldersOverride) ? foldersOverride : this.workspaceFolders;
+    const wsNorms = folders.map((w) => ({ raw: w, norm: normalizePathKey(w) })).filter((w) => w.norm);
     for (const p of entry.workspacePaths) {
       for (const ws of wsNorms) {
         if (p === ws.norm || p.startsWith(`${ws.norm}/`)) {
@@ -1322,9 +1327,13 @@ class TranscriptEngine {
     return { tokens5h, output5h, reset5hMs, tokens7d, tokensToday, roundsToday };
   }
 
-  getSnapshot(preferredConvId = '', nowMs = Date.now()) {
+  getSnapshot(preferredConvId = '', nowMs = Date.now(), options = {}) {
     const { appDataDirs } = this.refresh(false);
     const globalCeiling = this.getGlobalObservedCeiling();
+    const effectiveFolders = Array.isArray(options.workspaceFoldersOverride)
+      ? options.workspaceFoldersOverride
+      : this.workspaceFolders;
+    const aggregateBgThinking = Boolean(options.aggregateBackgroundThinking);
 
     const allMainEntries = [...this.entries.values()]
       .filter((e) => !e.isSubagent)
@@ -1333,20 +1342,21 @@ class TranscriptEngine {
     let activeEntry = null;
     if (preferredConvId && this.entries.has(preferredConvId.toLowerCase())) {
       activeEntry = this.entries.get(preferredConvId.toLowerCase());
-    } else if (this.matchWorkspaceFirst && this.workspaceFolders.length > 0) {
-      activeEntry = allMainEntries.find((e) => this.matchesCurrentWorkspace(e)) || allMainEntries[0] || null;
+    } else if (this.matchWorkspaceFirst && effectiveFolders.length > 0) {
+      activeEntry = allMainEntries.find((e) => this.matchesWorkspaceList(e, effectiveFolders)) || allMainEntries[0] || null;
     } else {
       activeEntry = allMainEntries[0] || null;
     }
 
-    // Collect waiting alerts across ALL recent main conversations
+    // Collect waiting alerts & background thinking across ALL recent main conversations
     const waitingAlerts = [];
+    const bgThinkingEntries = [];
     for (const e of allMainEntries.slice(0, 20)) {
       const w = getEntryWaitState(e, nowMs);
       if (w) {
         waitingAlerts.push({
           convId: e.id,
-          projectName: this.inferProjectName(e),
+          projectName: this.inferProjectName(e, effectiveFolders),
           title: e.title || e.firstPrompt.slice(0, 40) || e.id.slice(0, 8),
           kind: w.kind,
           label: w.label,
@@ -1355,8 +1365,19 @@ class TranscriptEngine {
           key: `${e.id}:${w.stepIndex}:${w.kind}`,
           elapsedMs: w.elapsedMs
         });
+      } else if ((!activeEntry || e.id !== activeEntry.id) && isEntryThinking(e, nowMs)) {
+        bgThinkingEntries.push(e);
       }
     }
+
+    const backgroundThinking = bgThinkingEntries.length > 0
+      ? {
+          count: bgThinkingEntries.length,
+          convId: bgThinkingEntries[0].id,
+          projectName: this.inferProjectName(bgThinkingEntries[0], effectiveFolders),
+          title: bgThinkingEntries[0].title || bgThinkingEntries[0].firstPrompt.slice(0, 40) || bgThinkingEntries[0].id.slice(0, 8)
+        }
+      : null;
 
     const rolling = this.computeRollingUsage(nowMs);
     const conversations = allMainEntries.slice(0, 40).map((e) => {
@@ -1369,8 +1390,8 @@ class TranscriptEngine {
       return {
         id: e.id,
         title: e.title || e.firstPrompt.slice(0, 50) || `会话 ${e.id.slice(0, 8)}`,
-        projectName: this.inferProjectName(e),
-        matchesWorkspace: this.matchesCurrentWorkspace(e),
+        projectName: this.inferProjectName(e, effectiveFolders),
+        matchesWorkspace: this.matchesWorkspaceList(e, effectiveFolders),
         modelRaw: e.modelRaw,
         modelLabel: e.modelLabel || 'Gemini',
         promptCount: e.promptCount,
@@ -1393,14 +1414,18 @@ class TranscriptEngine {
     });
 
     if (!activeEntry) {
+      const fallbackPose = waitingAlerts.length > 0
+        ? 'wait'
+        : (aggregateBgThinking && backgroundThinking ? 'eat' : 'idle');
       return {
         hasData: false,
         appDataDirs,
         activeConvId: '',
-        pose: waitingAlerts.length > 0 ? 'wait' : 'idle',
-        isThinking: false,
+        pose: fallbackPose,
+        isThinking: fallbackPose === 'eat',
         waitingAlerts,
         activeWait: waitingAlerts[0] || null,
+        backgroundThinking,
         active: null,
         rolling,
         conversations
@@ -1411,16 +1436,18 @@ class TranscriptEngine {
     const contextPct = ceiling > 0 ? Math.min(100, Math.round((activeEntry.currentTokens / ceiling) * 1000) / 10) : 0;
     const promptDenom = activeEntry.totalInputTokens + activeEntry.totalCacheReadTokens;
     const cacheHitPct = promptDenom > 0 ? Math.round((activeEntry.totalCacheReadTokens / promptDenom) * 1000) / 10 : 0;
-    const activeWait = getEntryWaitState(activeEntry, nowMs)
+    const activeEntryWait = getEntryWaitState(activeEntry, nowMs);
+    const activeWait = activeEntryWait
       ? {
           convId: activeEntry.id,
-          projectName: this.inferProjectName(activeEntry),
+          projectName: this.inferProjectName(activeEntry, effectiveFolders),
           title: activeEntry.title || activeEntry.firstPrompt.slice(0, 40) || activeEntry.id.slice(0, 8),
-          ...getEntryWaitState(activeEntry, nowMs),
-          key: `${activeEntry.id}:${getEntryWaitState(activeEntry, nowMs).stepIndex}:${getEntryWaitState(activeEntry, nowMs).kind}`
+          ...activeEntryWait,
+          key: `${activeEntry.id}:${activeEntryWait.stepIndex}:${activeEntryWait.kind}`
         }
       : (waitingAlerts[0] || null);
-    const thinking = isEntryThinking(activeEntry, nowMs);
+    const activeThinking = isEntryThinking(activeEntry, nowMs);
+    const thinking = activeThinking || Boolean(aggregateBgThinking && backgroundThinking);
     const pose = activeWait ? 'wait' : (thinking ? 'eat' : 'idle');
 
     return {
@@ -1431,11 +1458,12 @@ class TranscriptEngine {
       isThinking: thinking,
       waitingAlerts,
       activeWait,
+      backgroundThinking,
       active: {
         id: activeEntry.id,
         title: activeEntry.title || activeEntry.firstPrompt.slice(0, 50) || `会话 ${activeEntry.id.slice(0, 8)}`,
-        projectName: this.inferProjectName(activeEntry),
-        matchesWorkspace: this.matchesCurrentWorkspace(activeEntry),
+        projectName: this.inferProjectName(activeEntry, effectiveFolders),
+        matchesWorkspace: this.matchesWorkspaceList(activeEntry, effectiveFolders),
         modelRaw: activeEntry.modelRaw,
         modelLabel: activeEntry.modelLabel || 'Gemini',
         promptCount: activeEntry.promptCount,

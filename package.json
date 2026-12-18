@@ -162,6 +162,19 @@
           "type": "boolean",
           "default": true,
           "description": "启动 IDE 时默认开启全屏/全 IDE 透明猫娘浮窗（仅显示透明猫娘图，支持全区域任意拖拽，仅限 Windows）"
+        },
+        "antigravityNeko.multiWindowOverlayMode": {
+          "type": "string",
+          "enum": [
+            "single",
+            "multi"
+          ],
+          "enumDescriptions": [
+            "单猫娘焦点跟随（推荐）：全机仅显示 1 个浮动猫娘，自动跟随当前焦点 IDE 窗口（全部失焦时复用上一个 IDE 窗口焦点），并聚合后台窗口思考与待确认提醒，主窗口关闭后自动无缝接管。",
+            "多窗口错位防重叠：每个 IDE 窗口各自显示 1 个独立浮动猫娘，第 1 个默认右下角、第 2 个默认左下角并自动翻转、更多窗口依次错开，各自独立记忆位置。"
+          ],
+          "default": "single",
+          "description": "打开多个 Antigravity IDE 窗口时的透明猫娘浮窗协同策略"
         }
       }
     }

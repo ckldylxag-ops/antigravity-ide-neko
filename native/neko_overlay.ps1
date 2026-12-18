@@ -1,5 +1,8 @@
 param(
-  [int]$ParentPid = 0
+  [int]$ParentPid = 0,
+  [string]$MutexName = "",
+  [int]$SlotIndex = 0,
+  [string]$WindowLabel = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,6 +57,13 @@ public class NekoOverlayHost
     };
 
     private readonly int _parentPid;
+    private readonly string _mutexName;
+    private int _slotIndex;
+    private string _windowLabel;
+    private string _overlayMode = "single";
+    private int _activeWindowCount = 1;
+    private Mutex _instanceMutex = null;
+    private bool _ownsMutex = false;
     private readonly object _stdoutLock = new object();
     private readonly Queue<Dictionary<string, object>> _stdoutQueue = new Queue<Dictionary<string, object>>();
     private readonly AutoResetEvent _stdoutSignal = new AutoResetEvent(false);
@@ -140,6 +150,7 @@ public class NekoOverlayHost
     private Dictionary<string, object> _rollingData = null;
     private Dictionary<string, object> _activeWait = null;
     private Dictionary<string, object> _activeTurnSummary = null;
+    private Dictionary<string, object> _backgroundThinking = null;
 
     // Runtime interaction & high-FPS spring animation state
     private bool _isPressed = false;
@@ -178,15 +189,44 @@ public class NekoOverlayHost
     private DispatcherTimer _bubbleHideTimer;
     private DispatcherTimer _watchdogTimer;
 
-    public NekoOverlayHost(int parentPid)
+    public NekoOverlayHost(int parentPid) : this(parentPid, "", 0, "")
+    {
+    }
+
+    public NekoOverlayHost(int parentPid, string mutexName, int slotIndex, string windowLabel)
     {
         _parentPid = parentPid;
+        _mutexName = mutexName ?? "";
+        _slotIndex = slotIndex < 0 ? 0 : slotIndex;
+        _windowLabel = windowLabel ?? "";
     }
 
     public void Run()
     {
         Console.InputEncoding = new UTF8Encoding(false);
         Console.OutputEncoding = new UTF8Encoding(false);
+
+        if (!string.IsNullOrEmpty(_mutexName))
+        {
+            try
+            {
+                bool createdNew;
+                _instanceMutex = new Mutex(true, _mutexName, out createdNew);
+                if (!createdNew)
+                {
+                    try { _instanceMutex.Close(); } catch { }
+                    _instanceMutex = null;
+                    Console.Out.WriteLine("{\"event\":\"already_running\"}");
+                    Console.Out.Flush();
+                    return;
+                }
+                _ownsMutex = true;
+            }
+            catch
+            {
+                // Ignore mutex creation errors on restricted environments and continue normally
+            }
+        }
 
         _app = new Application();
         _app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
@@ -203,9 +243,45 @@ public class NekoOverlayHost
 
         _petWin.Show();
         EnterHighFpsMode(1.0);
-        EmitEvent(new Dictionary<string, object> { { "event", "ready" } });
+        EmitEvent(new Dictionary<string, object>
+        {
+            { "event", "ready" },
+            { "slotIndex", _slotIndex },
+            { "x", Math.Round(_petWin.Left) },
+            { "y", Math.Round(_petWin.Top) },
+            { "flippedLeft", _flippedLeft }
+        });
 
         _app.Run();
+    }
+
+    private Point GetDefaultCornerPosition(int slotIndex, double width, double height)
+    {
+        var wa = SystemParameters.WorkArea;
+        double rightX = wa.Right - width - 16;
+        double leftX = wa.Left + 16;
+        double bottomY = wa.Bottom - height - 8;
+
+        if (slotIndex <= 0)
+        {
+            return new Point(rightX, bottomY);
+        }
+        if (slotIndex == 1)
+        {
+            return new Point(leftX, bottomY);
+        }
+        if (slotIndex == 2)
+        {
+            return new Point(Math.Max(leftX, rightX - width - 20), bottomY);
+        }
+        if (slotIndex == 3)
+        {
+            return new Point(Math.Min(rightX, leftX + width + 20), bottomY);
+        }
+        int tier = (slotIndex - 2) / 2;
+        bool isLeft = (slotIndex % 2) == 1;
+        double y = Math.Max(wa.Top + 16, bottomY - tier * (height + 16));
+        return new Point(isLeft ? leftX : rightX, y);
     }
 
     private void BuildPetWindow()
@@ -223,9 +299,11 @@ public class NekoOverlayHost
             Height = _size
         };
 
-        var wa = SystemParameters.WorkArea;
-        _petWin.Left = wa.Right - _size - 16;
-        _petWin.Top = wa.Bottom - _size - 8;
+        var defPos = GetDefaultCornerPosition(_slotIndex, _size, _size);
+        _petWin.Left = defPos.X;
+        _petWin.Top = defPos.Y;
+        ClampPetPosition();
+        UpdateFlipState();
 
         _scaleTransform = new ScaleTransform(1.0, 1.0);
         _rotateTransform = new RotateTransform(0.0);
@@ -304,7 +382,7 @@ public class NekoOverlayHost
         menu.Items.Add(sizeMenu);
 
         menu.Items.Add(MakeMenuItem("🔊 开关猫娘音效", () => EmitCommand("toggleSound")));
-        menu.Items.Add(MakeMenuItem("📍 归位到右下角", ResetToBottomRight));
+        menu.Items.Add(MakeMenuItem("📍 归位默认角落", ResetToBottomRight));
         menu.Items.Add(new Separator());
         menu.Items.Add(MakeMenuItem("🙈 隐藏桌面浮窗", () => EmitCommand("hideOverlay")));
 
@@ -546,6 +624,20 @@ public class NekoOverlayHost
         try { if (_watchdogTimer != null) _watchdogTimer.Stop(); } catch { }
         try { if (_bubbleWin != null) _bubbleWin.Close(); } catch { }
         try { if (_petWin != null) _petWin.Close(); } catch { }
+        try
+        {
+            if (_instanceMutex != null)
+            {
+                if (_ownsMutex)
+                {
+                    try { _instanceMutex.ReleaseMutex(); } catch { }
+                    _ownsMutex = false;
+                }
+                _instanceMutex.Close();
+                _instanceMutex = null;
+            }
+        }
+        catch { }
         try { if (_app != null) _app.Shutdown(); } catch { }
     }
 
@@ -636,10 +728,12 @@ public class NekoOverlayHost
 
     private void ResetToBottomRight()
     {
-        var wa = SystemParameters.WorkArea;
-        _petWin.Left = wa.Right - _petWin.Width - 16;
-        _petWin.Top = wa.Bottom - _petWin.Height - 8;
+        var defPos = GetDefaultCornerPosition(_slotIndex, _petWin.Width, _petWin.Height);
+        _petWin.Left = defPos.X;
+        _petWin.Top = defPos.Y;
+        ClampPetPosition();
         UpdateFlipState();
+        EnterHighFpsMode(0.6);
         if (_bubbleStage > 0) PositionAndShowBubble();
         EmitEvent(new Dictionary<string, object>
         {
@@ -1020,6 +1114,16 @@ public class NekoOverlayHost
         }
 
         // Stage 1: Stats bars
+        string activeProj = GetStr(_activeData, "projectName", "");
+        if (string.IsNullOrEmpty(activeProj)) activeProj = _windowLabel;
+        if (!string.IsNullOrEmpty(activeProj) && (_activeWindowCount > 1 || _overlayMode == "multi" || !string.IsNullOrEmpty(_windowLabel)))
+        {
+            var projTb = MakeText("📁 " + activeProj, 9.5 * fs, true, BrushTextTurnTitle);
+            projTb.TextTrimming = TextTrimming.CharacterEllipsis;
+            projTb.MaxWidth = 200 * _bubbleScale;
+            _bubbleBody.Children.Add(projTb);
+        }
+
         double cPct = GetDbl(_activeData, "contextPct", 0);
         string cUsed = FmtTokens(GetDbl(_activeData, "currentTokens", 0));
         string cMax = FmtTokens(GetDbl(_activeData, "contextCeiling", 1000000));
@@ -1031,6 +1135,17 @@ public class NekoOverlayHost
         _bubbleBody.Children.Add(MakeBarRow("上下文", cPct + "% (" + cUsed + "/" + cMax + ")", cPct, PctBrush(cPct), fs));
         _bubbleBody.Children.Add(MakeBarRow("缓存命中", hPct + "% · " + tot, hPct, BrushCacheFill, fs));
         _bubbleBody.Children.Add(MakeText("5h " + t5h + " · 今日 " + tToday, 10 * fs, false, BrushTextSub));
+
+        if (_backgroundThinking != null)
+        {
+            string bgProj = GetStr(_backgroundThinking, "projectName", "后台窗口");
+            int bgCount = (int)GetDbl(_backgroundThinking, "count", 1);
+            string bgHint = bgCount > 1
+                ? ("🍚 后台 " + bgCount + " 个窗口思考中（" + bgProj + " 等）")
+                : ("🍚 后台 [" + bgProj + "] 思考中");
+            _bubbleBody.Children.Add(MakeText(bgHint, 9 * fs, true, BrushTextAlertTitle));
+        }
+
         _bubbleBody.Children.Add(MakeText("再摸头看台词 →", 9 * fs, false, BrushTextHint));
     }
 
@@ -1231,6 +1346,16 @@ public class NekoOverlayHost
         }
         if (type != "sync") return;
 
+        var overlayMeta = GetDict(msg, "overlayMeta");
+        if (overlayMeta != null)
+        {
+            _overlayMode = GetStr(overlayMeta, "mode", _overlayMode);
+            _slotIndex = Math.Max(0, (int)GetDbl(overlayMeta, "slotIndex", _slotIndex));
+            string wl = GetStr(overlayMeta, "windowLabel", "");
+            if (!string.IsNullOrEmpty(wl)) _windowLabel = wl;
+            _activeWindowCount = Math.Max(1, (int)GetDbl(overlayMeta, "activeWindowCount", _activeWindowCount));
+        }
+
         var frames = GetDict(msg, "frames");
         if (frames != null)
         {
@@ -1265,7 +1390,7 @@ public class NekoOverlayHost
             double nextSize = Math.Max(72, Math.Min(220, GetDbl(prefs, "size", _size)));
             if (Math.Abs(nextSize - _size) > 0.5)
             {
-                double dx = _size - nextSize;
+                double dx = _flippedLeft ? 0.0 : (_size - nextSize);
                 double dy = _size - nextSize;
                 _size = nextSize;
                 _petWin.Width = _size;
@@ -1329,6 +1454,7 @@ public class NekoOverlayHost
             _activeData = GetDict(snap, "active");
             _rollingData = GetDict(snap, "rolling");
             _activeWait = GetDict(snap, "activeWait");
+            _backgroundThinking = GetDict(snap, "backgroundThinking");
 
             if (_activeWait != null)
             {
@@ -1447,5 +1573,5 @@ public class NekoOverlayHost
 
 Add-Type -TypeDefinition $csharpCode -ReferencedAssemblies PresentationFramework, PresentationCore, WindowsBase, System.Web.Extensions, System.Xaml
 
-$hostObj = New-Object NekoOverlayHost($ParentPid)
+$hostObj = New-Object NekoOverlayHost($ParentPid, $MutexName, $SlotIndex, $WindowLabel)
 $hostObj.Run()

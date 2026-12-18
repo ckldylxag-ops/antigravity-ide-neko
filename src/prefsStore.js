@@ -28,6 +28,8 @@ const DEFAULT_PREFS = {
   overlayEnabled: true,
   overlayX: null,
   overlayY: null,
+  overlayResetSeq: 0,
+  overlaySlotPositions: {},
   customDialogues: [],
   customFrames: {
     idle: '',
@@ -67,6 +69,22 @@ function normalizeCustomFrames(raw) {
   return out;
 }
 
+function normalizeSlotPositions(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, val] of Object.entries(raw)) {
+    const slotKey = String(k).trim();
+    if (!/^\d+$/.test(slotKey)) continue;
+    if (!val || typeof val !== 'object') continue;
+    const x = Number(val.x);
+    const y = Number(val.y);
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      out[slotKey] = { x: Math.round(x), y: Math.round(y) };
+    }
+  }
+  return out;
+}
+
 function normalizePrefs(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const skin = BUILTIN_SKINS.includes(src.skin) ? src.skin : DEFAULT_PREFS.skin;
@@ -98,6 +116,8 @@ function normalizePrefs(raw) {
     overlayY: src.overlayY !== null && src.overlayY !== undefined && Number.isFinite(Number(src.overlayY))
       ? Math.round(Number(src.overlayY))
       : null,
+    overlayResetSeq: Math.max(0, Math.floor(Number(src.overlayResetSeq) || 0)),
+    overlaySlotPositions: normalizeSlotPositions(src.overlaySlotPositions),
     customDialogues: normalizeCustomDialogues(src.customDialogues),
     customFrames: normalizeCustomFrames(src.customFrames)
   };
@@ -108,6 +128,8 @@ class PrefsStore {
     this.storageDir = storageDir;
     this.prefsPath = path.join(storageDir, 'neko_prefs.json');
     this.customAssetsDir = path.join(storageDir, 'custom_assets');
+    this._lastMtimeMs = 0;
+    this._lastSize = -1;
     this.prefs = this.load();
   }
 
@@ -116,28 +138,73 @@ class PrefsStore {
     fs.mkdirSync(this.customAssetsDir, { recursive: true });
   }
 
+  _updateFileStat() {
+    try {
+      const st = fs.statSync(this.prefsPath);
+      this._lastMtimeMs = st.mtimeMs;
+      this._lastSize = st.size;
+    } catch {
+      this._lastMtimeMs = 0;
+      this._lastSize = -1;
+    }
+  }
+
   load() {
     try {
       if (fs.existsSync(this.prefsPath)) {
+        const st = fs.statSync(this.prefsPath);
         const parsed = JSON.parse(fs.readFileSync(this.prefsPath, 'utf8'));
+        this._lastMtimeMs = st.mtimeMs;
+        this._lastSize = st.size;
         return normalizePrefs(parsed);
       }
     } catch {}
+    this._lastMtimeMs = 0;
+    this._lastSize = -1;
     return normalizePrefs(DEFAULT_PREFS);
   }
 
+  reloadIfChanged() {
+    try {
+      if (!fs.existsSync(this.prefsPath)) return false;
+      const st = fs.statSync(this.prefsPath);
+      if (st.mtimeMs === this._lastMtimeMs && st.size === this._lastSize) return false;
+      const parsed = JSON.parse(fs.readFileSync(this.prefsPath, 'utf8'));
+      this.prefs = normalizePrefs(parsed);
+      this._lastMtimeMs = st.mtimeMs;
+      this._lastSize = st.size;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   get() {
+    const slotPositions = {};
+    for (const [k, v] of Object.entries(this.prefs.overlaySlotPositions || {})) {
+      slotPositions[k] = { x: v.x, y: v.y };
+    }
     return {
       ...this.prefs,
+      overlaySlotPositions: slotPositions,
       customDialogues: [...this.prefs.customDialogues],
       customFrames: { ...this.prefs.customFrames }
     };
   }
 
   save(patch = {}) {
+    this.reloadIfChanged();
+    let nextSlotPositions = { ...(this.prefs.overlaySlotPositions || {}) };
+    if (patch.overlaySlotPositions && typeof patch.overlaySlotPositions === 'object') {
+      for (const [k, v] of Object.entries(patch.overlaySlotPositions)) {
+        if (v === null) delete nextSlotPositions[k];
+        else nextSlotPositions[k] = v;
+      }
+    }
     const merged = {
       ...this.prefs,
       ...patch,
+      overlaySlotPositions: nextSlotPositions,
       customFrames: patch.customFrames
         ? { ...this.prefs.customFrames, ...patch.customFrames }
         : this.prefs.customFrames
@@ -145,9 +212,16 @@ class PrefsStore {
     this.prefs = normalizePrefs(merged);
     try {
       this.ensureDirs();
-      const tmp = `${this.prefsPath}.tmp.${process.pid}`;
-      fs.writeFileSync(tmp, JSON.stringify(this.prefs, null, 2) + '\n', 'utf8');
-      fs.renameSync(tmp, this.prefsPath);
+      const text = JSON.stringify(this.prefs, null, 2) + '\n';
+      const tmp = `${this.prefsPath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 6)}`;
+      fs.writeFileSync(tmp, text, 'utf8');
+      try {
+        fs.renameSync(tmp, this.prefsPath);
+      } catch {
+        fs.writeFileSync(this.prefsPath, text, 'utf8');
+        try { fs.unlinkSync(tmp); } catch {}
+      }
+      this._updateFileStat();
     } catch {}
     return this.get();
   }
