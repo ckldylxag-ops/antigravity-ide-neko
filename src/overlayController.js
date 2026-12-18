@@ -32,6 +32,7 @@ class OverlayController {
     this.slotIndex = 0;
     this.windowLabel = '';
     this.activeWindowCount = 1;
+    this._cachedSoundPaths = null;
   }
 
   isSupported() {
@@ -68,13 +69,29 @@ class OverlayController {
   }
 
   _resolveSoundPaths() {
+    if (this._cachedSoundPaths) return this._cachedSoundPaths;
     const soundsDir = path.join(this.extensionPath, 'media', 'sounds');
     const out = {};
     for (const name of SOUND_FILES) {
       const fp = path.join(soundsDir, `${name}.wav`);
       if (fs.existsSync(fp)) out[name] = fp;
     }
+    this._cachedSoundPaths = out;
     return out;
+  }
+
+  _compactSnapshot(snap) {
+    if (!snap || typeof snap !== 'object') return null;
+    return {
+      hasData: Boolean(snap.hasData),
+      activeConvId: snap.activeConvId || '',
+      pose: snap.pose || 'idle',
+      isThinking: Boolean(snap.isThinking),
+      activeWait: snap.activeWait || null,
+      backgroundThinking: snap.backgroundThinking || null,
+      active: snap.active || null,
+      rolling: snap.rolling || null
+    };
   }
 
   start(initialSnapshot = null, launchOptions = {}) {
@@ -241,7 +258,7 @@ class OverlayController {
       },
       frames: this._resolveFramePaths(rawPrefs),
       sounds: this._resolveSoundPaths(),
-      snapshot: this.lastSnapshot
+      snapshot: this._compactSnapshot(this.lastSnapshot)
     });
   }
 

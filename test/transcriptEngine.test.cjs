@@ -34,20 +34,170 @@ test('formatModelLabel formats Gemini 4 and generic slugs cleanly', () => {
   assert.equal(formatModelLabel('claude-sonnet-4-5'), 'Claude Sonnet 4 5');
 });
 
-test('classifyToolCallsWait distinguishes immediate question vs delayed run_command', () => {
+test('classifyToolCallsWait distinguishes immediate confirmations, bypass commands, and delayed tools', () => {
   const q = classifyToolCallsWait([{ name: 'ask_question', args: {} }]);
   assert.equal(q.kind, 'question');
   assert.equal(q.delayMs, 0);
 
   const cmd = classifyToolCallsWait([{ name: 'run_command', args: { WaitMsBeforeAsync: '4000' } }]);
   assert.equal(cmd.kind, 'command');
-  assert.equal(cmd.delayMs, 7000);
+  assert.equal(cmd.delayMs, 5500);
 
-  const review = classifyToolCallsWait([
+  const bypassCmd = classifyToolCallsWait([{ name: 'run_command', args: { BypassSandbox: '"true"', WaitMsBeforeAsync: '8000' } }]);
+  assert.equal(bypassCmd.kind, 'command');
+  assert.equal(bypassCmd.delayMs, 1200);
+
+  const reviewObj = classifyToolCallsWait([
     { name: 'write_file', args: { ArtifactMetadata: { RequestFeedback: true } } }
   ]);
-  assert.equal(review.kind, 'review');
-  assert.equal(review.delayMs, 0);
+  assert.equal(reviewObj.kind, 'review');
+  assert.equal(reviewObj.delayMs, 0);
+
+  const reviewEscaped = classifyToolCallsWait([
+    { name: 'write_file', args: { ArtifactMetadata: '"{\\"RequestFeedback\\":true,\\"UserFacing\\":true}"' } }
+  ]);
+  assert.equal(reviewEscaped.kind, 'review');
+  assert.equal(reviewEscaped.delayMs, 0);
+
+  const notify = classifyToolCallsWait([
+    { name: 'notify_user', args: { BlockedOnUser: '"true"' } }
+  ]);
+  assert.equal(notify.kind, 'review');
+  assert.equal(notify.delayMs, 0);
+
+  // Mixed batch picks the earliest confirmation-gated tool delay instead of the slowest
+  const mixed = classifyToolCallsWait([
+    { name: 'read_file', args: { Path: '"a.js"' } },
+    { name: 'run_command', args: { BypassSandbox: 'true', WaitMsBeforeAsync: '5000' } }
+  ]);
+  assert.equal(mixed.kind, 'command');
+  assert.equal(mixed.delayMs, 1200);
+});
+
+test('TranscriptEngine preserves wait state when sibling parallel tool finishes before blocked tool', () => {
+  const appDataDir = makeTempBrain();
+  const convId = '33333333-4444-5555-6666-777777777777';
+  const now = Date.now();
+  const t0 = new Date(now - 10000).toISOString();
+  const t1 = new Date(now - 5000).toISOString();
+  const t2 = new Date(now - 4000).toISOString();
+
+  const fp = writeConversation(appDataDir, convId, [
+    {
+      step_index: 0,
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: t0,
+      content: '<USER_REQUEST>测试并行工具待确认</USER_REQUEST>'
+    },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: t1,
+      model: 'gemini-4-neon-xhigh',
+      tool_calls: [
+        { name: 'update_focus', args: { focus: '"Working"' } },
+        { name: 'run_command', args: { CommandLine: '"pnpm install"', BypassSandbox: 'true', WaitMsBeforeAsync: '5000' } }
+      ]
+    }
+  ]);
+
+  const engine = new TranscriptEngine({ appDataDir });
+  assert.equal(engine.refreshConversation(convId, appDataDir), true);
+
+  // Right after PLANNER_RESPONSE, delayMs is 1200 -> getNextWaitDelayMs reports remaining wait time
+  const rem = engine.getNextWaitDelayMs(now + 200);
+  assert.ok(rem !== null && rem > 0 && rem <= 1200);
+  assert.equal(engine.getSnapshot('', now + 200, { skipRefresh: true }).pose, 'eat');
+
+  // Sibling tool update_focus completes (GENERIC step 2) while run_command (step 3) is still awaiting confirmation!
+  fs.appendFileSync(
+    fp,
+    JSON.stringify({
+      step_index: 2,
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: t2,
+      content: 'OK'
+    }) + '\n',
+    'utf8'
+  );
+  assert.equal(engine.refreshConversation(convId, appDataDir), true);
+
+  // Even after GENERIC step 2 completed, run_command is still pending and triggers wait once 1200ms elapses
+  const waitSnap = engine.getSnapshot('', now + 1500, { skipRefresh: true });
+  assert.equal(waitSnap.pose, 'wait');
+  assert.ok(waitSnap.activeWait);
+  assert.equal(waitSnap.activeWait.kind, 'command');
+  assert.equal(waitSnap.activeWait.stepIndex, 1);
+
+  // Once run_command finishes (GENERIC step 3), wait clears immediately
+  fs.appendFileSync(
+    fp,
+    JSON.stringify({
+      step_index: 3,
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: new Date(now).toISOString(),
+      content: 'Command exited with code 0.'
+    }) + '\n',
+    'utf8'
+  );
+  assert.equal(engine.refreshConversation(convId, appDataDir), true);
+  const doneSnap = engine.getSnapshot('', now + 2000, { skipRefresh: true });
+  assert.equal(doneSnap.activeWait, null);
+  assert.equal(doneSnap.pose, 'eat');
+
+  fs.rmSync(appDataDir, { recursive: true, force: true });
+});
+
+test('TranscriptEngine immediately triggers wait on explicit WAITING status and OverlayController compacts snapshot payload', () => {
+  const { OverlayController } = require('../src/overlayController');
+  const appDataDir = makeTempBrain();
+  const convId = '44444444-5555-6666-7777-888888888888';
+  const now = Date.now();
+
+  writeConversation(appDataDir, convId, [
+    {
+      step_index: 0,
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: new Date(now - 2000).toISOString(),
+      content: '<USER_REQUEST>测试显式等待状态</USER_REQUEST>'
+    },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(now - 500).toISOString(),
+      model: 'gemini-4-neon-xhigh',
+      tool_calls: [{ name: 'run_command', args: { CommandLine: '"echo hi"', WaitMsBeforeAsync: '8000' } }]
+    },
+    {
+      step_index: 2,
+      type: 'GENERIC',
+      status: 'WAITING_FOR_USER',
+      created_at: new Date(now).toISOString(),
+      content: ''
+    }
+  ]);
+
+  const engine = new TranscriptEngine({ appDataDir });
+  engine.refresh(true);
+  const snap = engine.getSnapshot('', now + 10, { skipRefresh: true });
+  assert.equal(snap.pose, 'wait');
+  assert.ok(snap.activeWait);
+  assert.equal(snap.activeWait.kind, 'command');
+
+  const ctrl = new OverlayController(process.cwd(), null);
+  const compact = ctrl._compactSnapshot(snap);
+  assert.equal(compact.pose, 'wait');
+  assert.deepEqual(compact.activeWait, snap.activeWait);
+  assert.equal('conversations' in compact, false);
+  assert.equal('waitingAlerts' in compact, false);
+
+  fs.rmSync(appDataDir, { recursive: true, force: true });
 });
 
 test('TranscriptEngine parses incremental updates, state machine, median tok/s, breakdown & heatmap', () => {

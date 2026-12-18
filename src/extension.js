@@ -12,6 +12,7 @@ const { OverlayController } = require('./overlayController');
 const { OverlayCoordinator } = require('./overlayCoordinator');
 
 const SINGLE_OVERLAY_MUTEX = 'Local\\AntigravityIdeNekoOverlay_Single';
+const TRANSCRIPT_REL_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[\\/]\.system_generated[\\/]logs[\\/]transcript\.jsonl$/i;
 const WATCHED_COORD_FILES = new Set([
   'focused_window.json',
   'overlay_owner.json',
@@ -27,7 +28,6 @@ function readConfig() {
     pollIntervalMs: Math.max(800, Math.min(15000, Number(cfg.get('pollIntervalMs', 2000)) || 2000)),
     showStatusBar: Boolean(cfg.get('showStatusBar', true)),
     statusBarPriority: Number(cfg.get('statusBarPriority', 100)) || 100,
-    showWaitNotification: Boolean(cfg.get('showWaitNotification', true)),
     defaultContextWindow: Math.max(0, Number(cfg.get('defaultContextWindow', 0)) || 0),
     matchWorkspaceFirst: Boolean(cfg.get('matchWorkspaceFirst', true)),
     enableFloatingOverlay: Boolean(cfg.get('enableFloatingOverlay', true)),
@@ -65,15 +65,18 @@ function activate(context) {
 
   const observerPanel = new ObserverPanelProvider(context, engine, prefsStore);
 
-  const notifiedWaitKeys = new Set();
   let lastSnapshot = null;
   let lastOverlaySnapshot = null;
   let lastHandledResetSeq = prefsStore.get().overlayResetSeq || 0;
   let pollTimer = null;
   let heartbeatTimer = null;
+  let waitCheckTimer = null;
   let storageWatcher = null;
   let storageDebounceTimer = null;
-  let isFirstTick = true;
+  const brainWatchers = new Map();
+  const pendingWatchedConvs = new Map();
+  let watchNeedsFullRefresh = false;
+  let transcriptDebounceTimer = null;
 
   function getWindowContextInfo() {
     return {
@@ -83,14 +86,16 @@ function activate(context) {
     };
   }
 
-  function getLatestSnapshot(forceRefresh = false) {
+  function getLatestSnapshot(forceRefresh = false, skipRefresh = false) {
     if (forceRefresh) engine.refresh(true);
     const preferredConvId = prefsStore.get().selectedConvId || '';
-    lastSnapshot = engine.getSnapshot(preferredConvId);
+    lastSnapshot = engine.getSnapshot(preferredConvId, Date.now(), {
+      skipRefresh: Boolean(forceRefresh || skipRefresh)
+    });
     return lastSnapshot;
   }
 
-  function buildOverlayPayload(localSnap, mode) {
+  function buildOverlayPayload(localSnap, mode, skipRefresh = false) {
     if (mode === 'multi') {
       return {
         snap: localSnap,
@@ -109,7 +114,8 @@ function activate(context) {
       : (prefsStore.get().selectedConvId || '');
     const ovSnap = engine.getSnapshot(preferredConvId, Date.now(), {
       workspaceFoldersOverride: effectiveFolders,
-      aggregateBackgroundThinking: true
+      aggregateBackgroundThinking: true,
+      skipRefresh: Boolean(skipRefresh)
     });
     const windowLabel = (focused && focused.workspaceName)
       || ovSnap?.active?.projectName
@@ -155,7 +161,7 @@ function activate(context) {
         workspaceKey: wsFolders.join('|'),
         workspaceName: getWorkspaceLabel()
       });
-      const payload = buildOverlayPayload(baseSnap, 'multi');
+      const payload = buildOverlayPayload(baseSnap, 'multi', Boolean(opts.skipRefresh));
       lastOverlaySnapshot = payload.snap;
       const launchOpts = {
         mode: 'multi',
@@ -179,7 +185,7 @@ function activate(context) {
     coordinator.releaseSlot();
     const election = coordinator.tryAcquireOrRenewOwner();
     if (election.isOwner) {
-      const payload = buildOverlayPayload(baseSnap, 'single');
+      const payload = buildOverlayPayload(baseSnap, 'single', Boolean(opts.skipRefresh));
       lastOverlaySnapshot = payload.snap;
       const launchOpts = {
         mode: 'single',
@@ -278,47 +284,119 @@ function activate(context) {
     coordinator
   );
 
-  function maybeNotifyWait(snap) {
-    const currentCfg = readConfig();
-    const prefs = prefsStore.get();
-    if (!currentCfg.showWaitNotification || !prefs.reviewAlertEnabled) return;
-    const wait = snap?.activeWait;
-    if (!wait || !wait.key) return;
-    if (notifiedWaitKeys.has(wait.key)) return;
-    notifiedWaitKeys.add(wait.key);
-    if (isFirstTick) return;
-    // In single mode, avoid duplicate IDE popup alerts across non-owner windows unless this window is focused
-    if (currentCfg.multiWindowOverlayMode === 'single' && !coordinator.isOwner() && !vscode.window.state.focused) {
+  function scheduleNextWaitCheck() {
+    if (waitCheckTimer) {
+      clearTimeout(waitCheckTimer);
+      waitCheckTimer = null;
+    }
+    const nextMs = engine.getNextWaitDelayMs(Date.now());
+    if (nextMs === null) return;
+    const delay = Math.max(30, Math.min(nextMs + 25, readConfig().pollIntervalMs));
+    waitCheckTimer = setTimeout(() => {
+      waitCheckTimer = null;
+      tick(true);
+    }, delay);
+  }
+
+  function pushSnapshot(skipRefresh = false) {
+    prefsStore.reloadIfChanged();
+    const snap = getLatestSnapshot(false, skipRefresh);
+    statusBar.update(snap);
+    reconcileOverlay(snap, null, { skipRefresh: true });
+    sidebarProvider.postUpdate(snap, prefsStore.get(), false, isEffectiveOverlayActive());
+    if (observerPanel.panel) {
+      observerPanel.pushData(false);
+    }
+    scheduleNextWaitCheck();
+  }
+
+  function flushWatchedTranscripts() {
+    const needsFull = watchNeedsFullRefresh;
+    watchNeedsFullRefresh = false;
+    const batch = [...pendingWatchedConvs.entries()];
+    pendingWatchedConvs.clear();
+
+    if (needsFull) {
+      tick(true);
       return;
     }
 
-    vscode.window
-      .showWarningMessage(
-        `🐱 【${wait.projectName}】请求主人确认啦！(${wait.label})`,
-        '查看猫娘面板',
-        '打开观察窗口'
-      )
-      .then((choice) => {
-        if (choice === '查看猫娘面板') {
-          vscode.commands.executeCommand('antigravityNeko.focusPet');
-        } else if (choice === '打开观察窗口') {
-          observerPanel.open('observer', wait.convId);
-        }
-      });
+    let anyChanged = false;
+    for (const [convId, appDir] of batch) {
+      try {
+        if (engine.refreshConversation(convId, appDir)) anyChanged = true;
+      } catch {}
+    }
+
+    if (anyChanged || !lastSnapshot) {
+      try {
+        pushSnapshot(true);
+      } catch (err) {
+        console.error('[antigravity-ide-neko] watch update error:', err);
+      }
+    }
+  }
+
+  function closeBrainWatchers() {
+    for (const watcher of brainWatchers.values()) {
+      try { watcher.close(); } catch {}
+    }
+    brainWatchers.clear();
+  }
+
+  function syncBrainWatchers(forceReset = false) {
+    if (forceReset) closeBrainWatchers();
+    const appDirs = engine.resolveAppDataDirs();
+    const desired = new Set(appDirs);
+
+    for (const [dir, watcher] of [...brainWatchers.entries()]) {
+      if (!desired.has(dir)) {
+        try { watcher.close(); } catch {}
+        brainWatchers.delete(dir);
+      }
+    }
+
+    for (const appDir of appDirs) {
+      if (brainWatchers.has(appDir)) continue;
+      const brainDir = path.join(appDir, 'brain');
+      try {
+        const watcher = fs.watch(brainDir, { recursive: true, persistent: false }, (_eventType, filename) => {
+          if (filename) {
+            const m = TRANSCRIPT_REL_RE.exec(String(filename));
+            if (!m) return;
+            pendingWatchedConvs.set(m[1].toLowerCase(), appDir);
+          } else {
+            watchNeedsFullRefresh = true;
+          }
+          if (transcriptDebounceTimer) clearTimeout(transcriptDebounceTimer);
+          transcriptDebounceTimer = setTimeout(() => {
+            transcriptDebounceTimer = null;
+            flushWatchedTranscripts();
+          }, 50);
+        });
+        watcher.on('error', () => {
+          try { watcher.close(); } catch {}
+          if (brainWatchers.get(appDir) === watcher) brainWatchers.delete(appDir);
+        });
+        brainWatchers.set(appDir, watcher);
+      } catch {
+        // Fallback to periodic pollIntervalMs on platforms/filesystems without recursive fs.watch
+      }
+    }
   }
 
   function tick(forceRefresh = false) {
     try {
+      if (brainWatchers.size === 0) syncBrainWatchers(false);
       prefsStore.reloadIfChanged();
-      const snap = getLatestSnapshot(forceRefresh);
+      const snap = getLatestSnapshot(forceRefresh, false);
       statusBar.update(snap);
-      reconcileOverlay(snap);
+      reconcileOverlay(snap, null, { skipRefresh: true });
       sidebarProvider.postUpdate(snap, prefsStore.get(), false, isEffectiveOverlayActive());
       if (observerPanel.panel) {
         observerPanel.pushData(false);
       }
-      maybeNotifyWait(snap);
-      isFirstTick = false;
+      scheduleNextWaitCheck();
     } catch (err) {
       console.error('[antigravity-ide-neko] poll error:', err);
     }
@@ -447,6 +525,7 @@ function activate(context) {
         matchWorkspaceFirst: nextCfg.matchWorkspaceFirst
       });
       statusBar.setVisible(nextCfg.showStatusBar);
+      syncBrainWatchers(true);
       reconcileOverlay(lastSnapshot || getLatestSnapshot(false), nextCfg);
       resetPollTimer();
       tick(true);
@@ -466,6 +545,14 @@ function activate(context) {
           clearInterval(heartbeatTimer);
           heartbeatTimer = null;
         }
+        if (waitCheckTimer) {
+          clearTimeout(waitCheckTimer);
+          waitCheckTimer = null;
+        }
+        if (transcriptDebounceTimer) {
+          clearTimeout(transcriptDebounceTimer);
+          transcriptDebounceTimer = null;
+        }
         if (storageDebounceTimer) {
           clearTimeout(storageDebounceTimer);
           storageDebounceTimer = null;
@@ -474,10 +561,12 @@ function activate(context) {
           try { storageWatcher.close(); } catch {}
           storageWatcher = null;
         }
+        closeBrainWatchers();
       }
     }
   );
 
+  syncBrainWatchers(true);
   tick(true);
   resetPollTimer();
   startCoordinatorHeartbeatAndWatch();

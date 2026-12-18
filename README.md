@@ -80,7 +80,6 @@ npm run package
 | `antigravityNeko.appDataDir` | `""` | 自定义数据目录；留空自动探测 `~/.gemini/antigravity`、`~/.gemini/antigravity-ide` 等 |
 | `antigravityNeko.pollIntervalMs` | `2000` | 本地 `transcript.jsonl` 增量轮询间隔（毫秒） |
 | `antigravityNeko.showStatusBar` | `true` | 是否显示底部状态栏统计胶囊 |
-| `antigravityNeko.showWaitNotification` | `true` | 检测到待审批/提问时是否弹出 IDE 通知 |
 | `antigravityNeko.defaultContextWindow` | `0` | 手动覆写上下文上限 Token 数（`0` 为自动按模型与历史压缩点推断） |
 | `antigravityNeko.matchWorkspaceFirst` | `true` | 是否优先关联当前打开工作区对应的活跃对话 |
 | `antigravityNeko.enableFloatingOverlay` | `true` | 启动 IDE 时默认开启全屏透明猫娘浮窗（无文字纯猫娘，全区域自由拖拽，Windows） |

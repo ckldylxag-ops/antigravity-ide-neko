@@ -240,85 +240,152 @@ function inferDefaultContextWindow(rawModel, overrideWindow = 0) {
   return 200000;
 }
 
+function parseBoolArg(val) {
+  if (typeof val === 'boolean') return val;
+  return cleanTranscriptArgString(String(val ?? '')).toLowerCase() === 'true';
+}
+
+function hasRequestFeedbackTrue(meta) {
+  if (!meta) return false;
+  if (typeof meta === 'object') {
+    return parseBoolArg(meta.RequestFeedback);
+  }
+  const raw = String(meta);
+  const cleaned = cleanTranscriptArgString(raw);
+  return /["\\]*RequestFeedback["\\]*\s*[:=]\s*true\b/i.test(cleaned) ||
+    /["\\]*RequestFeedback["\\]*\s*[:=]\s*true\b/i.test(raw);
+}
+
+function isExplicitWaitStatus(status) {
+  const s = String(status || '').trim().toUpperCase();
+  if (!s) return false;
+  return /WAIT|PENDING_CONFIRM|PENDING_APPROV|AWAITING_USER|NEEDS_CONFIRM/.test(s);
+}
+
 function classifyToolCallsWait(toolCalls) {
   if (!Array.isArray(toolCalls) || toolCalls.length === 0) {
     return { kind: '', label: '', delayMs: 0, toolName: '' };
   }
   let hasPermissionTool = false;
-  let maxPermissionDelayMs = 0;
+  let minPermissionDelayMs = Infinity;
   let permissionToolName = '';
   let permissionKind = 'permission';
   let permissionLabel = '权限/操作待确认';
+
+  const recordCandidate = (kind, label, delayMs, toolName) => {
+    hasPermissionTool = true;
+    if (!permissionToolName || delayMs < minPermissionDelayMs) {
+      minPermissionDelayMs = delayMs;
+      permissionToolName = toolName;
+      permissionKind = kind;
+      permissionLabel = label;
+    }
+  };
 
   for (const tc of toolCalls) {
     if (!tc || typeof tc !== 'object') continue;
     const name = typeof tc.name === 'string' ? tc.name.trim() : '';
     const args = tc.args && typeof tc.args === 'object' ? tc.args : {};
 
-    if (name === 'ask_question' || name === 'ask_user' || name === 'ask_followup_question') {
+    if (
+      name === 'ask_question' ||
+      name === 'ask_user' ||
+      name === 'ask_followup_question' ||
+      name === 'ask_user_question'
+    ) {
       return { kind: 'question', label: '提问等待主人回答', delayMs: 0, toolName: name };
     }
     if (name === 'ask_custom_permission' || name.includes('permission')) {
       return { kind: 'permission', label: '权限请求待确认', delayMs: 0, toolName: name };
     }
-    if (name === 'write_file' || name === 'edit_file') {
-      const meta = args.ArtifactMetadata;
-      const metaStr = typeof meta === 'string' ? meta : JSON.stringify(meta || '');
-      if (metaStr && /"RequestFeedback"\s*:\s*true/i.test(metaStr)) {
+    if (name === 'notify_user' && parseBoolArg(args.BlockedOnUser)) {
+      return { kind: 'review', label: '等待主人回复/确认', delayMs: 0, toolName: name };
+    }
+    if (
+      name === 'write_file' || name === 'edit_file' || name === 'write_to_file' ||
+      name === 'replace_file_content' || name === 'multi_replace_file_content'
+    ) {
+      if (hasRequestFeedbackTrue(args.ArtifactMetadata)) {
         return { kind: 'review', label: '方案审查待确认', delayMs: 0, toolName: name };
       }
     }
     if (name === 'run_command') {
       const rawWait = parseInt(String(args.WaitMsBeforeAsync ?? '').replace(/^["'\s]+|["'\s]+$/g, ''), 10);
-      const waitMs = Number.isFinite(rawWait) && rawWait > 0 ? Math.min(Math.max(rawWait, 500), 15000) : 5000;
-      const bypass = String(args.BypassSandbox ?? '').toLowerCase() === 'true';
-      hasPermissionTool = true;
-      const delay = bypass ? 2500 : waitMs + 3000;
-      if (!permissionToolName || delay >= maxPermissionDelayMs) {
-        permissionToolName = name;
-        permissionKind = 'command';
-        permissionLabel = '终端命令待确认';
-      }
-      maxPermissionDelayMs = Math.max(maxPermissionDelayMs, delay);
+      const waitMs = Number.isFinite(rawWait) && rawWait > 0 ? Math.min(Math.max(rawWait, 500), 15000) : 3500;
+      const bypass = parseBoolArg(args.BypassSandbox);
+      const delay = bypass ? 1200 : waitMs + 1500;
+      recordCandidate('command', '终端命令待确认', delay, name);
       continue;
     }
     if (
-      name === 'read_file' || name === 'write_file' || name === 'edit_file' ||
-      name === 'view_file' || name === 'list_dir' || name === 'delete_file'
+      name === 'write_file' || name === 'edit_file' || name === 'write_to_file' ||
+      name === 'replace_file_content' || name === 'multi_replace_file_content' || name === 'delete_file'
     ) {
-      hasPermissionTool = true;
-      if (!permissionToolName) {
-        permissionToolName = name;
-        permissionKind = 'permission';
-        permissionLabel = '文件操作待确认';
-      }
-      maxPermissionDelayMs = Math.max(maxPermissionDelayMs, 5000);
+      recordCandidate('permission', '文件操作待确认', 2000, name);
+      continue;
+    }
+    if (name === 'read_file' || name === 'view_file' || name === 'list_dir') {
+      recordCandidate('permission', '文件操作待确认', 2500, name);
     }
   }
 
   return hasPermissionTool
-    ? { kind: permissionKind, label: permissionLabel, delayMs: maxPermissionDelayMs, toolName: permissionToolName }
+    ? { kind: permissionKind, label: permissionLabel, delayMs: minPermissionDelayMs, toolName: permissionToolName }
     : { kind: '', label: '', delayMs: 0, toolName: '' };
 }
 
+function getEntryWaitAnchorMs(entry) {
+  if (!entry) return 0;
+  if (entry.pendingWaitAnchorMs > 0) return entry.pendingWaitAnchorMs;
+  return Math.max(entry.mtimeMs || 0, entry.lastStepMs || 0, entry.lastActiveMs || 0);
+}
+
+function isEntryWaitEligible(entry) {
+  if (!entry || entry.lastStepStatus === 'CANCELED') return false;
+  if (!entry.lastStepWaitKind) return false;
+  if (entry.lastStepType === 'PLANNER_RESPONSE' && entry.lastStepHasToolCalls) return true;
+  if (
+    entry.lastStepType === 'GENERIC' &&
+    entry.lastStepHasToolCalls &&
+    Array.isArray(entry.pendingToolCalls) &&
+    entry.pendingToolCalls.length > 0
+  ) {
+    return true;
+  }
+  if (entry.lastStepType === 'GENERIC' && isExplicitWaitStatus(entry.lastStepStatus)) return true;
+  return false;
+}
+
 function getEntryWaitState(entry, nowMs = Date.now()) {
-  if (!entry || entry.lastStepStatus === 'CANCELED') return null;
-  if (entry.lastStepType !== 'PLANNER_RESPONSE' || !entry.lastStepHasToolCalls) return null;
+  if (!isEntryWaitEligible(entry)) return null;
   const kind = entry.lastStepWaitKind || '';
-  if (!kind) return null;
-  const lastAct = Math.max(entry.mtimeMs || 0, entry.lastStepMs || 0, entry.lastActiveMs || 0);
+  const lastAct = getEntryWaitAnchorMs(entry);
   if (!lastAct) return null;
   const elapsed = nowMs - lastAct;
   if (elapsed > 12 * 60 * 60 * 1000) return null;
   const delayMs = typeof entry.lastStepWaitDelayMs === 'number' ? entry.lastStepWaitDelayMs : 0;
   if (elapsed < delayMs) return null;
+  const stepIndex = entry.pendingPlannerStepIndex >= 0
+    ? entry.pendingPlannerStepIndex
+    : (entry.lastParsedStepIndex >= 0 ? entry.lastParsedStepIndex : entry.stepCount);
   return {
     kind,
     label: entry.lastStepWaitLabel || '请求主人确认',
     toolName: entry.lastStepWaitToolName || '',
-    stepIndex: entry.lastParsedStepIndex >= 0 ? entry.lastParsedStepIndex : entry.stepCount,
+    stepIndex,
     elapsedMs: elapsed
   };
+}
+
+function getEntryPendingWaitRemainingMs(entry, nowMs = Date.now()) {
+  if (!isEntryWaitEligible(entry)) return null;
+  const lastAct = getEntryWaitAnchorMs(entry);
+  if (!lastAct) return null;
+  const elapsed = nowMs - lastAct;
+  if (elapsed > 12 * 60 * 60 * 1000) return null;
+  const delayMs = typeof entry.lastStepWaitDelayMs === 'number' ? entry.lastStepWaitDelayMs : 0;
+  if (elapsed >= delayMs) return null;
+  return Math.max(20, delayMs - elapsed);
 }
 
 function isEntryThinking(entry, nowMs = Date.now()) {
@@ -437,6 +504,10 @@ function createEmptyEntry(convId, transcriptPath, appDataDir) {
     lastStepWaitLabel: '',
     lastStepWaitDelayMs: 0,
     lastStepWaitToolName: '',
+    pendingPlannerStepIndex: -1,
+    pendingToolCalls: [],
+    completedGenericSteps: new Set(),
+    pendingWaitAnchorMs: 0,
     isSubagent: false,
     title: '',
     archived: false,
@@ -488,26 +559,36 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0) {
   const hasError = !hasUser && !hasPlanner && !hasCheckpoint && !hasSystem && !hasGeneric && line.includes('"type":"ERROR_MESSAGE"');
 
   const fastStepMatch = /"step_index"\s*:\s*(\d+)/.exec(line);
-  if (fastStepMatch) {
-    const sIdx = parseInt(fastStepMatch[1], 10);
-    if (Number.isFinite(sIdx) && sIdx + 1 > entry.stepCount) entry.stepCount = sIdx + 1;
+  const fastStepIdx = fastStepMatch ? parseInt(fastStepMatch[1], 10) : -1;
+  if (Number.isFinite(fastStepIdx) && fastStepIdx >= 0 && fastStepIdx + 1 > entry.stepCount) {
+    entry.stepCount = fastStepIdx + 1;
   }
 
-  if (hasGeneric) {
-    entry.lastStepType = 'GENERIC';
-    entry.lastStepStatus = line.includes('"status":"RUNNING"')
-      ? 'RUNNING'
-      : (line.includes('"status":"ERROR"') ? 'ERROR' : 'DONE');
+  const clearPendingWait = () => {
     entry.lastStepHasToolCalls = false;
-    entry.lastStepIsCompletedReply = false;
     entry.lastStepWaitKind = '';
     entry.lastStepWaitLabel = '';
     entry.lastStepWaitDelayMs = 0;
     entry.lastStepWaitToolName = '';
+    entry.pendingPlannerStepIndex = -1;
+    entry.pendingToolCalls = [];
+    entry.completedGenericSteps = new Set();
+    entry.pendingWaitAnchorMs = 0;
+  };
+
+  if (hasGeneric) {
+    entry.lastStepType = 'GENERIC';
+    const statusMatch = /"status"\s*:\s*"([^"]+)"/.exec(line);
+    const genericStatus = statusMatch ? statusMatch[1].trim().toUpperCase() : 'DONE';
+    entry.lastStepStatus = genericStatus;
+    entry.lastStepIsCompletedReply = false;
+
     const tsMatch = /"created_at"\s*:\s*"([^"]+)"/.exec(line);
+    let genericTsMs = 0;
     if (tsMatch) {
       const tsMs = Date.parse(tsMatch[1]);
       if (tsMs > 0) {
+        genericTsMs = tsMs;
         entry.lastStepTimestampMs = tsMs;
         entry.lastStepMs = Math.max(entry.lastStepMs || 0, tsMs);
         if (tsMs >= entry.lastActiveMs) {
@@ -516,18 +597,57 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0) {
         }
       }
     }
+
+    if (isExplicitWaitStatus(genericStatus)) {
+      if (!entry.lastStepWaitKind) {
+        entry.lastStepWaitKind = 'permission';
+        entry.lastStepWaitLabel = '权限/操作待确认';
+      }
+      entry.lastStepWaitDelayMs = 0;
+      if (!entry.pendingWaitAnchorMs) {
+        entry.pendingWaitAnchorMs = Math.max(fallbackMtimeMs || 0, genericTsMs || 0, entry.lastActiveMs || 0);
+      }
+    } else if (genericStatus === 'RUNNING') {
+      // Tool is actively running; preserve pending tool calls and anchor until completion.
+    } else if (Array.isArray(entry.pendingToolCalls) && entry.pendingToolCalls.length > 0) {
+      const isDuplicateGeneric = fastStepIdx >= 0 && entry.completedGenericSteps.has(fastStepIdx);
+      if (!isDuplicateGeneric) {
+        if (fastStepIdx >= 0) entry.completedGenericSteps.add(fastStepIdx);
+        const targetToolIdx =
+          entry.pendingPlannerStepIndex >= 0 && fastStepIdx >= 0
+            ? fastStepIdx - entry.pendingPlannerStepIndex - 1
+            : -1;
+        const matchPos = targetToolIdx >= 0
+          ? entry.pendingToolCalls.findIndex((item) => item.index === targetToolIdx)
+          : -1;
+        if (matchPos >= 0) {
+          entry.pendingToolCalls.splice(matchPos, 1);
+        } else {
+          entry.pendingToolCalls.shift();
+        }
+      }
+
+      if (entry.pendingToolCalls.length > 0) {
+        const waitSpec = classifyToolCallsWait(entry.pendingToolCalls.map((item) => item.tc));
+        entry.lastStepHasToolCalls = true;
+        entry.lastStepWaitKind = waitSpec.kind;
+        entry.lastStepWaitLabel = waitSpec.label;
+        entry.lastStepWaitDelayMs = waitSpec.delayMs;
+        entry.lastStepWaitToolName = waitSpec.toolName;
+      } else {
+        clearPendingWait();
+      }
+    } else {
+      clearPendingWait();
+    }
     return;
   }
 
   if (hasError) {
     entry.lastStepType = 'ERROR_MESSAGE';
     entry.lastStepStatus = 'ERROR';
-    entry.lastStepHasToolCalls = false;
     entry.lastStepIsCompletedReply = false;
-    entry.lastStepWaitKind = '';
-    entry.lastStepWaitLabel = '';
-    entry.lastStepWaitDelayMs = 0;
-    entry.lastStepWaitToolName = '';
+    clearPendingWait();
     return;
   }
 
@@ -575,12 +695,8 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0) {
     }
     entry.lastStepType = 'USER_INPUT';
     entry.lastStepStatus = typeof obj.status === 'string' ? obj.status : 'DONE';
-    entry.lastStepHasToolCalls = false;
     entry.lastStepIsCompletedReply = false;
-    entry.lastStepWaitKind = '';
-    entry.lastStepWaitLabel = '';
-    entry.lastStepWaitDelayMs = 0;
-    entry.lastStepWaitToolName = '';
+    clearPendingWait();
 
     if (clean && !isRepeatStep) {
       if (stepIdx >= 0) entry.lastParsedStepIndex = stepIdx;
@@ -618,7 +734,37 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0) {
     }
 
     const stepStatus = typeof obj.status === 'string' ? obj.status : 'DONE';
-    const waitSpec = hasTools ? classifyToolCallsWait(toolCalls) : { kind: '', label: '', delayMs: 0, toolName: '' };
+    if (hasTools) {
+      if (stepIdx < 0 || entry.pendingPlannerStepIndex !== stepIdx) {
+        entry.pendingPlannerStepIndex = stepIdx;
+        entry.pendingToolCalls = toolCalls.map((tc, idx) => ({ index: idx, tc }));
+        entry.completedGenericSteps = new Set();
+        entry.pendingWaitAnchorMs = Math.max(fallbackMtimeMs || 0, createdMs || 0, entry.lastActiveMs || 0);
+      } else if (entry.completedGenericSteps.size === 0) {
+        entry.pendingToolCalls = toolCalls.map((tc, idx) => ({ index: idx, tc }));
+        if (!entry.pendingWaitAnchorMs) {
+          entry.pendingWaitAnchorMs = Math.max(fallbackMtimeMs || 0, createdMs || 0, entry.lastActiveMs || 0);
+        }
+      }
+    } else {
+      entry.pendingPlannerStepIndex = -1;
+      entry.pendingToolCalls = [];
+      entry.completedGenericSteps = new Set();
+      entry.pendingWaitAnchorMs = 0;
+    }
+
+    const activeTools = hasTools ? entry.pendingToolCalls.map((item) => item.tc) : [];
+    const waitSpec = activeTools.length > 0
+      ? classifyToolCallsWait(activeTools)
+      : { kind: '', label: '', delayMs: 0, toolName: '' };
+    if (hasTools && isExplicitWaitStatus(stepStatus)) {
+      waitSpec.delayMs = 0;
+      if (!waitSpec.kind) {
+        waitSpec.kind = 'permission';
+        waitSpec.label = '权限/操作待确认';
+        waitSpec.toolName = toolCalls[0]?.name || '';
+      }
+    }
 
     entry.lastStepType = 'PLANNER_RESPONSE';
     entry.lastStepStatus = stepStatus;
@@ -751,6 +897,7 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0) {
     if (isRepeatStep) return;
     if (stepIdx >= 0) entry.lastParsedStepIndex = stepIdx;
     entry.lastStepIsCompletedReply = false;
+    clearPendingWait();
     entry.compactCount += 1;
     if (entry.lastPlannerTokens > 0) {
       entry.compactTriggerTokens.push(entry.lastPlannerTokens);
@@ -775,12 +922,8 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0) {
   if (type === 'SYSTEM_MESSAGE') {
     entry.lastStepType = 'SYSTEM_MESSAGE';
     entry.lastStepStatus = typeof obj.status === 'string' ? obj.status : 'DONE';
-    entry.lastStepHasToolCalls = false;
     entry.lastStepIsCompletedReply = false;
-    entry.lastStepWaitKind = '';
-    entry.lastStepWaitLabel = '';
-    entry.lastStepWaitDelayMs = 0;
-    entry.lastStepWaitToolName = '';
+    clearPendingWait();
     if (createdMs > 0) {
       entry.lastStepTimestampMs = createdMs;
       entry.lastStepMs = Math.max(entry.lastStepMs || 0, createdMs);
@@ -1271,6 +1414,42 @@ class TranscriptEngine {
     return { changed: anyChanged, appDataDirs };
   }
 
+  refreshConversation(convId, appDataDir = '') {
+    const id = String(convId || '').trim().toLowerCase();
+    if (!UUID_RE.test(id)) return false;
+    const existing = this.entries.get(id);
+    const candidateDirs = appDataDir ? [appDataDir] : this.resolveAppDataDirs();
+    for (const dir of candidateDirs) {
+      const transcriptPath = path.join(dir, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+      let stat;
+      try {
+        stat = fs.statSync(transcriptPath);
+        if (!stat.isFile()) continue;
+      } catch {
+        continue;
+      }
+      const res = updateTranscriptEntry(id, transcriptPath, dir, existing, stat);
+      if (res && res.entry) {
+        this.entries.set(id, res.entry);
+        return Boolean(res.changed);
+      }
+      return false;
+    }
+    return false;
+  }
+
+  getNextWaitDelayMs(nowMs = Date.now()) {
+    let soonestMs = null;
+    for (const entry of this.entries.values()) {
+      if (entry.isSubagent) continue;
+      const remaining = getEntryPendingWaitRemainingMs(entry, nowMs);
+      if (remaining !== null && (soonestMs === null || remaining < soonestMs)) {
+        soonestMs = remaining;
+      }
+    }
+    return soonestMs;
+  }
+
   getGlobalObservedCeiling() {
     const samples = [];
     for (const entry of this.entries.values()) {
@@ -1328,7 +1507,9 @@ class TranscriptEngine {
   }
 
   getSnapshot(preferredConvId = '', nowMs = Date.now(), options = {}) {
-    const { appDataDirs } = this.refresh(false);
+    const appDataDirs = options.skipRefresh
+      ? this.resolveAppDataDirs()
+      : this.refresh(false).appDataDirs;
     const globalCeiling = this.getGlobalObservedCeiling();
     const effectiveFolders = Array.isArray(options.workspaceFoldersOverride)
       ? options.workspaceFoldersOverride
@@ -1614,6 +1795,7 @@ module.exports = {
   TranscriptEngine,
   classifyToolCallsWait,
   getEntryWaitState,
+  getEntryPendingWaitRemainingMs,
   isEntryThinking,
   formatModelLabel,
   formatLocalDateKey,

@@ -92,6 +92,7 @@ public class NekoOverlayHost
     private string _pressLoadedPath = "";
     private string _releaseLoadedPath = "";
     private string _alertLoadedPath = "";
+    private string _lastAudioPreloadKey = "";
 
     private static readonly SolidColorBrush BrushBubbleBorderNormal = MakeFrozenBrush(167, 139, 250);
     private static readonly SolidColorBrush BrushBubbleBgAlert = MakeFrozenBrush(255, 251, 235);
@@ -601,7 +602,7 @@ public class NekoOverlayHost
                     catch { continue; }
                     if (parsed == null) continue;
                     var captured = parsed;
-                    _app.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => HandleIncomingMessage(captured)));
+                    _app.Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() => HandleIncomingMessage(captured)));
                 }
             }
             catch { }
@@ -1246,6 +1247,11 @@ public class NekoOverlayHost
     {
         try
         {
+            string alertFp;
+            if (_soundPaths.TryGetValue("review_alert", out alertFp) && File.Exists(alertFp))
+            {
+                EnsureMediaLoaded(_alertPlayer, ref _alertLoadedPath, alertFp);
+            }
             if (_soundSet == "custom" && !string.IsNullOrEmpty(_customAudioPath) && File.Exists(_customAudioPath))
             {
                 EnsureMediaLoaded(_releasePlayer, ref _releaseLoadedPath, _customAudioPath);
@@ -1360,26 +1366,57 @@ public class NekoOverlayHost
         if (frames != null)
         {
             var preloadList = new List<string>();
-            _framePaths.Clear();
+            bool framesChanged = frames.Count != _framePaths.Count;
             foreach (var kv in frames)
             {
-                if (kv.Value != null)
+                string nextPath = kv.Value != null ? kv.Value.ToString() : "";
+                string oldPath;
+                if (!_framePaths.TryGetValue(kv.Key, out oldPath) || !string.Equals(oldPath, nextPath, StringComparison.OrdinalIgnoreCase))
                 {
-                    string p = kv.Value.ToString();
-                    _framePaths[kv.Key] = p;
-                    if (!string.IsNullOrEmpty(p)) preloadList.Add(p);
+                    framesChanged = true;
                 }
             }
-            PreloadFramesAsync(preloadList);
+            if (framesChanged)
+            {
+                _framePaths.Clear();
+                foreach (var kv in frames)
+                {
+                    if (kv.Value != null)
+                    {
+                        string p = kv.Value.ToString();
+                        _framePaths[kv.Key] = p;
+                        if (!string.IsNullOrEmpty(p)) preloadList.Add(p);
+                    }
+                }
+                PreloadFramesAsync(preloadList);
+            }
         }
 
         var sounds = GetDict(msg, "sounds");
         if (sounds != null)
         {
-            _soundPaths.Clear();
-            foreach (var kv in sounds)
+            bool soundsChanged = sounds.Count != _soundPaths.Count;
+            if (!soundsChanged)
             {
-                if (kv.Value != null) _soundPaths[kv.Key] = kv.Value.ToString();
+                foreach (var kv in sounds)
+                {
+                    string nextPath = kv.Value != null ? kv.Value.ToString() : "";
+                    string oldPath;
+                    if (!_soundPaths.TryGetValue(kv.Key, out oldPath) || !string.Equals(oldPath, nextPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        soundsChanged = true;
+                        break;
+                    }
+                }
+            }
+            if (soundsChanged)
+            {
+                _soundPaths.Clear();
+                foreach (var kv in sounds)
+                {
+                    if (kv.Value != null) _soundPaths[kv.Key] = kv.Value.ToString();
+                }
+                _lastAudioPreloadKey = "";
             }
         }
 
@@ -1444,7 +1481,12 @@ public class NekoOverlayHost
             }
         }
 
-        _app.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(PreloadActiveSounds));
+        string audioKey = _soundSet + "|" + _customAudioPath + "|" + _soundPaths.Count;
+        if (audioKey != _lastAudioPreloadKey)
+        {
+            _lastAudioPreloadKey = audioKey;
+            _app.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(PreloadActiveSounds));
+        }
 
         var snap = GetDict(msg, "snapshot");
         if (snap != null)

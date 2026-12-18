@@ -142,11 +142,6 @@
           "default": 100,
           "description": "底部状态栏胶囊排序优先级（数值越大越靠左）"
         },
-        "antigravityNeko.showWaitNotification": {
-          "type": "boolean",
-          "default": true,
-          "description": "当检测到 AI 等待确认、权限审批或提问时，弹出 IDE 通知提醒"
-        },
         "antigravityNeko.defaultContextWindow": {
           "type": "number",
           "default": 0,
