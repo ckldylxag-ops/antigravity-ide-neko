@@ -301,7 +301,7 @@ class NekoSidebarProvider {
           <div class="gn-kv">
             <div class="gn-kv-k">摸头计数</div>
             <div id="gn-kv-pats" class="gn-kv-v">0 次</div>
-            <div id="gn-kv-pats-sub" class="gn-kv-sub">经典紫瞳皮肤</div>
+            <div id="gn-kv-pats-sub" class="gn-kv-sub">粉金异瞳皮肤</div>
           </div>
         </div>
       </div>
@@ -316,8 +316,8 @@ class NekoSidebarProvider {
       <div>
         <div class="gn-sec-title"><span>🎨 默认皮肤</span></div>
         <div class="gn-chip-row">
-          <button class="gn-chip" data-skin="purple">💜 经典紫瞳</button>
           <button class="gn-chip" data-skin="heterochromia">💗💛 粉金异瞳</button>
+          <button class="gn-chip" data-skin="purple">💜 经典紫瞳</button>
         </div>
       </div>
 
@@ -367,8 +367,8 @@ class NekoSidebarProvider {
       <div>
         <div class="gn-sec-title"><span>🔊 戳一下音效</span><span id="gn-set-vol-val">78%</span></div>
         <div class="gn-chip-row" style="margin-bottom:6px;">
-          <button class="gn-chip" data-soundset="boing">Q弹叮咚</button>
           <button class="gn-chip" data-soundset="nya">软萌喵呜</button>
+          <button class="gn-chip" data-soundset="boing">Q弹叮咚</button>
           <button class="gn-chip" data-soundset="duck">小黄鸭</button>
           <button class="gn-chip" id="gn-btn-pick-audio">选本地音频</button>
         </div>

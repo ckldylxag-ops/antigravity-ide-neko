@@ -44,7 +44,7 @@ class OverlayController {
   }
 
   _resolveFramePaths(prefs) {
-    const skin = prefs.skin === 'heterochromia' ? 'heterochromia' : 'purple';
+    const skin = prefs.skin === 'purple' ? 'purple' : 'heterochromia';
     const pngDir = path.join(this.extensionPath, 'media', 'frames_png', skin);
     const webpDir = skin === 'heterochromia'
       ? path.join(this.extensionPath, 'media', 'skins', 'heterochromia')

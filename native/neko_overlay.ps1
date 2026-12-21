@@ -126,14 +126,14 @@ public class NekoOverlayHost
     }
 
     // Prefs & telemetry state
-    private string _skin = "purple";
+    private string _skin = "heterochromia";
     private double _size = 136;
     private double _opacity = 1.0;
     private double _bubbleScale = 1.0;
     private double _bubbleFontScale = 1.0;
     private int _bubbleAutoHideSec = 8;
     private bool _soundEnabled = true;
-    private string _soundSet = "boing";
+    private string _soundSet = "nya";
     private double _volume = 0.78;
     private string _customAudioPath = "";
     private bool _turnCostBubble = true;
@@ -371,8 +371,8 @@ public class NekoOverlayHost
         menu.Items.Add(new Separator());
 
         var skinMenu = new MenuItem { Header = "🎨 切换皮肤" };
-        skinMenu.Items.Add(MakeMenuItem("💜 经典紫瞳", () => EmitSavePrefs(new Dictionary<string, object> { { "skin", "purple" } })));
         skinMenu.Items.Add(MakeMenuItem("💗💛 粉金异瞳", () => EmitSavePrefs(new Dictionary<string, object> { { "skin", "heterochromia" } })));
+        skinMenu.Items.Add(MakeMenuItem("💜 经典紫瞳", () => EmitSavePrefs(new Dictionary<string, object> { { "skin", "purple" } })));
         menu.Items.Add(skinMenu);
 
         var sizeMenu = new MenuItem { Header = "📏 调整挂件大小" };
@@ -1257,7 +1257,7 @@ public class NekoOverlayHost
                 EnsureMediaLoaded(_releasePlayer, ref _releaseLoadedPath, _customAudioPath);
                 return;
             }
-            string activeSet = (_soundSet == "nya" || _soundSet == "duck") ? _soundSet : "boing";
+            string activeSet = (_soundSet == "boing" || _soundSet == "duck") ? _soundSet : "nya";
             string pressFp, releaseFp;
             if (_soundPaths.TryGetValue(activeSet + "_press", out pressFp) && File.Exists(pressFp))
             {
@@ -1288,7 +1288,7 @@ public class NekoOverlayHost
             if (phase == "release") PlayFile(_releasePlayer, ref _releaseLoadedPath, _customAudioPath);
             return;
         }
-        string activeSet = (_soundSet == "nya" || _soundSet == "duck") ? _soundSet : "boing";
+        string activeSet = (_soundSet == "boing" || _soundSet == "duck") ? _soundSet : "nya";
         string key = activeSet + "_" + phase;
         string fp;
         if (_soundPaths.TryGetValue(key, out fp) && File.Exists(fp))

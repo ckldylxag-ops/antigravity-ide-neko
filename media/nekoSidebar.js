@@ -217,12 +217,12 @@
   }
 
   function playPokeSound(phase) {
-    const set = state.prefs?.soundSet || 'boing';
+    const set = state.prefs?.soundSet || 'nya';
     if (set === 'custom' && state.customAudioB64) {
       if (phase === 'release') playSound('custom', 'release');
       return;
     }
-    const activeSet = ['boing', 'nya', 'duck'].includes(set) ? set : 'boing';
+    const activeSet = ['boing', 'nya', 'duck'].includes(set) ? set : 'nya';
     playSound(`${activeSet}_${phase}`, phase);
   }
 
@@ -357,7 +357,7 @@
     const root = document.getElementById('gn-root');
     if (root) root.setAttribute('data-pose', pose);
 
-    const skinMap = state.skinUris[p.skin] || state.skinUris.purple || {};
+    const skinMap = state.skinUris[p.skin] || state.skinUris.heterochromia || {};
     for (const f of FRAME_NAMES) {
       const img = document.getElementById(`gn-frame-${f.key}`);
       if (!img) continue;
@@ -522,7 +522,7 @@
     setTxt('gn-kv-speed', act.speedTokPerSec ? `${act.speedTokPerSec} tok/s` : '-- tok/s');
     setTxt('gn-kv-speed-sub', `${act.promptCount} 轮 · ${act.stepCount} 步`);
     setTxt('gn-kv-pats', `${state.prefs?.patCount || 0} 次`);
-    setTxt('gn-kv-pats-sub', state.prefs?.skin === 'heterochromia' ? '粉金异瞳皮肤' : '经典紫瞳皮肤');
+    setTxt('gn-kv-pats-sub', state.prefs?.skin === 'purple' ? '经典紫瞳皮肤' : '粉金异瞳皮肤');
   }
 
   function renderSettings() {

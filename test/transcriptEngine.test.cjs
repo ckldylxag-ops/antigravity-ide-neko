@@ -321,10 +321,12 @@ test('TranscriptEngine parses incremental updates, state machine, median tok/s, 
 test('PrefsStore saves, reloads, normalizes values and resets custom frames', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-neko-prefs-'));
   const store = new PrefsStore(dir);
-  assert.equal(store.get().skin, 'purple');
+  assert.equal(store.get().skin, 'heterochromia');
+  assert.equal(store.get().soundSet, 'nya');
 
   store.save({
-    skin: 'heterochromia',
+    skin: 'purple',
+    soundSet: 'boing',
     size: 999, // should clamp to 220
     patCount: 7,
     customDialogues: ['喵喵喵', '喵喵喵', '  工作加油  '],
@@ -332,7 +334,8 @@ test('PrefsStore saves, reloads, normalizes values and resets custom frames', ()
   });
 
   const reloaded = new PrefsStore(dir);
-  assert.equal(reloaded.get().skin, 'heterochromia');
+  assert.equal(reloaded.get().skin, 'purple');
+  assert.equal(reloaded.get().soundSet, 'boing');
   assert.equal(reloaded.get().size, 220);
   assert.equal(reloaded.get().patCount, 7);
   assert.deepEqual(reloaded.get().customDialogues, ['喵喵喵', '工作加油']);

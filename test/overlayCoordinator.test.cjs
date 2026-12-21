@@ -114,15 +114,15 @@ test('PrefsStore reloadIfChanged merges cross-window updates without overwriting
     const storeA = new PrefsStore(dir);
     const storeB = new PrefsStore(dir);
 
-    storeA.save({ skin: 'heterochromia', overlaySlotPositions: { '0': { x: 1200, y: 800 } } });
+    storeA.save({ skin: 'purple', overlaySlotPositions: { '0': { x: 1200, y: 800 } } });
     assert.equal(storeB.reloadIfChanged(), true);
-    assert.equal(storeB.get().skin, 'heterochromia');
+    assert.equal(storeB.get().skin, 'purple');
     assert.deepEqual(storeB.get().overlaySlotPositions['0'], { x: 1200, y: 800 });
 
     // Store B writes slot 1 position + size without losing store A's skin or slot 0 position
     storeB.save({ size: 172, overlaySlotPositions: { '1': { x: 20, y: 800 } } });
     assert.equal(storeA.reloadIfChanged(), true);
-    assert.equal(storeA.get().skin, 'heterochromia');
+    assert.equal(storeA.get().skin, 'purple');
     assert.equal(storeA.get().size, 172);
     assert.deepEqual(storeA.get().overlaySlotPositions['0'], { x: 1200, y: 800 });
     assert.deepEqual(storeA.get().overlaySlotPositions['1'], { x: 20, y: 800 });

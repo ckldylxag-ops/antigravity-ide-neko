@@ -8,7 +8,7 @@ const BUILTIN_SKINS = ['purple', 'heterochromia'];
 const SOUND_SETS = ['boing', 'nya', 'duck', 'custom'];
 
 const DEFAULT_PREFS = {
-  skin: 'purple',
+  skin: 'heterochromia',
   size: 136,
   opacity: 1,
   bubbleScale: 1,
@@ -20,7 +20,7 @@ const DEFAULT_PREFS = {
   reviewAlertEnabled: true,
   reviewAlertSound: true,
   soundEnabled: true,
-  soundSet: 'boing',
+  soundSet: 'nya',
   volume: 0.78,
   customAudioPath: '',
   patCount: 0,
