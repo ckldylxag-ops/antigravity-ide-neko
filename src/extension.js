@@ -13,6 +13,7 @@ const { OverlayCoordinator } = require('./overlayCoordinator');
 
 const SINGLE_OVERLAY_MUTEX = 'Local\\AntigravityIdeNekoOverlay_Single';
 const TRANSCRIPT_REL_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[\\/]\.system_generated[\\/]logs[\\/]transcript\.jsonl$/i;
+const ANNOTATION_FILE_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.pbtxt$/i;
 const WATCHED_COORD_FILES = new Set([
   'focused_window.json',
   'overlay_owner.json',
@@ -74,6 +75,7 @@ function activate(context) {
   let storageWatcher = null;
   let storageDebounceTimer = null;
   const brainWatchers = new Map();
+  const annotationWatchers = new Map();
   const pendingWatchedConvs = new Map();
   let watchNeedsFullRefresh = false;
   let transcriptDebounceTimer = null;
@@ -337,11 +339,23 @@ function activate(context) {
     }
   }
 
+  function scheduleWatchedFlush() {
+    if (transcriptDebounceTimer) clearTimeout(transcriptDebounceTimer);
+    transcriptDebounceTimer = setTimeout(() => {
+      transcriptDebounceTimer = null;
+      flushWatchedTranscripts();
+    }, 50);
+  }
+
   function closeBrainWatchers() {
     for (const watcher of brainWatchers.values()) {
       try { watcher.close(); } catch {}
     }
     brainWatchers.clear();
+    for (const watcher of annotationWatchers.values()) {
+      try { watcher.close(); } catch {}
+    }
+    annotationWatchers.clear();
   }
 
   function syncBrainWatchers(forceReset = false) {
@@ -355,39 +369,62 @@ function activate(context) {
         brainWatchers.delete(dir);
       }
     }
+    for (const [dir, watcher] of [...annotationWatchers.entries()]) {
+      if (!desired.has(dir)) {
+        try { watcher.close(); } catch {}
+        annotationWatchers.delete(dir);
+      }
+    }
 
     for (const appDir of appDirs) {
-      if (brainWatchers.has(appDir)) continue;
-      const brainDir = path.join(appDir, 'brain');
-      try {
-        const watcher = fs.watch(brainDir, { recursive: true, persistent: false }, (_eventType, filename) => {
-          if (filename) {
-            const m = TRANSCRIPT_REL_RE.exec(String(filename));
-            if (!m) return;
-            pendingWatchedConvs.set(m[1].toLowerCase(), appDir);
-          } else {
-            watchNeedsFullRefresh = true;
+      if (!brainWatchers.has(appDir)) {
+        const brainDir = path.join(appDir, 'brain');
+        try {
+          const watcher = fs.watch(brainDir, { recursive: true, persistent: false }, (_eventType, filename) => {
+            if (filename) {
+              const m = TRANSCRIPT_REL_RE.exec(String(filename));
+              if (!m) return;
+              pendingWatchedConvs.set(m[1].toLowerCase(), appDir);
+            } else {
+              watchNeedsFullRefresh = true;
+            }
+            scheduleWatchedFlush();
+          });
+          watcher.on('error', () => {
+            try { watcher.close(); } catch {}
+            if (brainWatchers.get(appDir) === watcher) brainWatchers.delete(appDir);
+          });
+          brainWatchers.set(appDir, watcher);
+        } catch {
+          // Fallback to periodic pollIntervalMs on platforms/filesystems without recursive fs.watch
+        }
+      }
+
+      if (!annotationWatchers.has(appDir)) {
+        const annDir = path.join(appDir, 'annotations');
+        try {
+          if (fs.existsSync(annDir)) {
+            const annWatcher = fs.watch(annDir, { persistent: false }, (_eventType, filename) => {
+              if (!filename) return;
+              const m = ANNOTATION_FILE_RE.exec(String(filename));
+              if (!m) return;
+              pendingWatchedConvs.set(m[1].toLowerCase(), appDir);
+              scheduleWatchedFlush();
+            });
+            annWatcher.on('error', () => {
+              try { annWatcher.close(); } catch {}
+              if (annotationWatchers.get(appDir) === annWatcher) annotationWatchers.delete(appDir);
+            });
+            annotationWatchers.set(appDir, annWatcher);
           }
-          if (transcriptDebounceTimer) clearTimeout(transcriptDebounceTimer);
-          transcriptDebounceTimer = setTimeout(() => {
-            transcriptDebounceTimer = null;
-            flushWatchedTranscripts();
-          }, 50);
-        });
-        watcher.on('error', () => {
-          try { watcher.close(); } catch {}
-          if (brainWatchers.get(appDir) === watcher) brainWatchers.delete(appDir);
-        });
-        brainWatchers.set(appDir, watcher);
-      } catch {
-        // Fallback to periodic pollIntervalMs on platforms/filesystems without recursive fs.watch
+        } catch {}
       }
     }
   }
 
   function tick(forceRefresh = false) {
     try {
-      if (brainWatchers.size === 0) syncBrainWatchers(false);
+      if (brainWatchers.size === 0 || annotationWatchers.size === 0) syncBrainWatchers(false);
       prefsStore.reloadIfChanged();
       const snap = getLatestSnapshot(forceRefresh, false);
       statusBar.update(snap);

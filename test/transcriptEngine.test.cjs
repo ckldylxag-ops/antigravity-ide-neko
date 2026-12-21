@@ -9,6 +9,7 @@ const path = require('node:path');
 const {
   TranscriptEngine,
   classifyToolCallsWait,
+  isTurboPermissionPreset,
   formatModelLabel,
   formatLocalDateKey
 } = require('../src/transcriptEngine');
@@ -41,11 +42,19 @@ test('classifyToolCallsWait distinguishes immediate confirmations, bypass comman
 
   const cmd = classifyToolCallsWait([{ name: 'run_command', args: { WaitMsBeforeAsync: '4000' } }]);
   assert.equal(cmd.kind, 'command');
-  assert.equal(cmd.delayMs, 5500);
+  assert.equal(cmd.delayMs, 6500);
 
   const bypassCmd = classifyToolCallsWait([{ name: 'run_command', args: { BypassSandbox: '"true"', WaitMsBeforeAsync: '8000' } }]);
   assert.equal(bypassCmd.kind, 'command');
-  assert.equal(bypassCmd.delayMs, 1200);
+  assert.equal(bypassCmd.delayMs, 1500);
+
+  // Slow sibling tool like search_web adds extra buffer in non-Turbo mode
+  const cmdWithWeb = classifyToolCallsWait([
+    { name: 'search_web', args: { query: '"test"' } },
+    { name: 'run_command', args: { WaitMsBeforeAsync: '5000' } }
+  ]);
+  assert.equal(cmdWithWeb.kind, 'command');
+  assert.equal(cmdWithWeb.delayMs, 13500);
 
   const reviewObj = classifyToolCallsWait([
     { name: 'write_file', args: { ArtifactMetadata: { RequestFeedback: true } } }
@@ -71,7 +80,37 @@ test('classifyToolCallsWait distinguishes immediate confirmations, bypass comman
     { name: 'run_command', args: { BypassSandbox: 'true', WaitMsBeforeAsync: '5000' } }
   ]);
   assert.equal(mixed.kind, 'command');
-  assert.equal(mixed.delayMs, 1200);
+  assert.equal(mixed.delayMs, 1500);
+
+  // Turbo preset suppresses heuristic waits for run_command & file ops, while preserving explicit prompts
+  assert.equal(isTurboPermissionPreset('AGENT_PERMISSION_PRESET_TURBO'), true);
+  assert.equal(isTurboPermissionPreset('AGENT_PERMISSION_PRESET_AUTO'), false);
+
+  const turboCmd = classifyToolCallsWait(
+    [{ name: 'run_command', args: { BypassSandbox: 'true', WaitMsBeforeAsync: '5000' } }],
+    { permissionPreset: 'AGENT_PERMISSION_PRESET_TURBO' }
+  );
+  assert.equal(turboCmd.kind, '');
+
+  const turboRead = classifyToolCallsWait(
+    [{ name: 'read_file', args: { Path: '"a.js"' } }],
+    { permissionPreset: 'AGENT_PERMISSION_PRESET_TURBO' }
+  );
+  assert.equal(turboRead.kind, '');
+
+  const turboAsk = classifyToolCallsWait(
+    [{ name: 'ask_question', args: {} }],
+    { permissionPreset: 'AGENT_PERMISSION_PRESET_TURBO' }
+  );
+  assert.equal(turboAsk.kind, 'question');
+  assert.equal(turboAsk.delayMs, 0);
+
+  const turboReview = classifyToolCallsWait(
+    [{ name: 'write_file', args: { ArtifactMetadata: { RequestFeedback: true } } }],
+    { permissionPreset: 'AGENT_PERMISSION_PRESET_TURBO' }
+  );
+  assert.equal(turboReview.kind, 'review');
+  assert.equal(turboReview.delayMs, 0);
 });
 
 test('TranscriptEngine preserves wait state when sibling parallel tool finishes before blocked tool', () => {
@@ -106,9 +145,9 @@ test('TranscriptEngine preserves wait state when sibling parallel tool finishes 
   const engine = new TranscriptEngine({ appDataDir });
   assert.equal(engine.refreshConversation(convId, appDataDir), true);
 
-  // Right after PLANNER_RESPONSE, delayMs is 1200 -> getNextWaitDelayMs reports remaining wait time
+  // Right after PLANNER_RESPONSE, delayMs is 1500 -> getNextWaitDelayMs reports remaining wait time
   const rem = engine.getNextWaitDelayMs(now + 200);
-  assert.ok(rem !== null && rem > 0 && rem <= 1200);
+  assert.ok(rem !== null && rem > 0 && rem <= 1500);
   assert.equal(engine.getSnapshot('', now + 200, { skipRefresh: true }).pose, 'eat');
 
   // Sibling tool update_focus completes (GENERIC step 2) while run_command (step 3) is still awaiting confirmation!
@@ -125,8 +164,8 @@ test('TranscriptEngine preserves wait state when sibling parallel tool finishes 
   );
   assert.equal(engine.refreshConversation(convId, appDataDir), true);
 
-  // Even after GENERIC step 2 completed, run_command is still pending and triggers wait once 1200ms elapses
-  const waitSnap = engine.getSnapshot('', now + 1500, { skipRefresh: true });
+  // Even after GENERIC step 2 completed, run_command is still pending and triggers wait once 1500ms elapses
+  const waitSnap = engine.getSnapshot('', now + 1800, { skipRefresh: true });
   assert.equal(waitSnap.pose, 'wait');
   assert.ok(waitSnap.activeWait);
   assert.equal(waitSnap.activeWait.kind, 'command');
@@ -196,6 +235,127 @@ test('TranscriptEngine immediately triggers wait on explicit WAITING status and 
   assert.deepEqual(compact.activeWait, snap.activeWait);
   assert.equal('conversations' in compact, false);
   assert.equal('waitingAlerts' in compact, false);
+
+  fs.rmSync(appDataDir, { recursive: true, force: true });
+});
+
+test('TranscriptEngine detects Turbo permission_preset from annotations pbtxt and suppresses false command wait alerts', () => {
+  const appDataDir = makeTempBrain();
+  const convId = '55555555-6666-7777-8888-999999999999';
+  const now = Date.now();
+  const annDir = path.join(appDataDir, 'annotations');
+  fs.mkdirSync(annDir, { recursive: true });
+  const annPath = path.join(annDir, `${convId}.pbtxt`);
+
+  // Conversation starts with Turbo preset enabled in annotations pbtxt
+  fs.writeFileSync(
+    annPath,
+    'title:"Turbo Test" permission_preset:AGENT_PERMISSION_PRESET_TURBO\n',
+    'utf8'
+  );
+
+  const fp = writeConversation(appDataDir, convId, [
+    {
+      step_index: 0,
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: new Date(now - 5000).toISOString(),
+      content: '<USER_REQUEST>在 Turbo 模式下运行命令</USER_REQUEST>'
+    },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(now - 1000).toISOString(),
+      model: 'gemini-4-neon-xhigh',
+      tool_calls: [
+        { name: 'run_command', args: { CommandLine: '"npm test"', WaitMsBeforeAsync: '5000', BypassSandbox: 'true' } }
+      ]
+    }
+  ]);
+
+  const engine = new TranscriptEngine({ appDataDir });
+  engine.refresh(true);
+
+  // Even 15 seconds into a long-running command, Turbo mode stays in 'eat' and NEVER fires fake command wait
+  const snapLong = engine.getSnapshot('', now + 15000, { skipRefresh: true });
+  assert.equal(snapLong.pose, 'eat');
+  assert.equal(snapLong.activeWait, null);
+  assert.equal(engine.getNextWaitDelayMs(now + 100), null);
+
+  // Explicit ask_question in the same Turbo conversation STILL triggers wait immediately!
+  fs.appendFileSync(
+    fp,
+    [
+      JSON.stringify({
+        step_index: 2,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: new Date(now).toISOString(),
+        content: 'Command exited with code 0.'
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date(now + 100).toISOString(),
+        model: 'gemini-4-neon-xhigh',
+        tool_calls: [{ name: 'ask_question', args: {} }]
+      })
+    ].join('\n') + '\n',
+    'utf8'
+  );
+  assert.equal(engine.refreshConversation(convId, appDataDir), true);
+  const askSnap = engine.getSnapshot('', now + 200, { skipRefresh: true });
+  assert.equal(askSnap.pose, 'wait');
+  assert.ok(askSnap.activeWait);
+  assert.equal(askSnap.activeWait.kind, 'question');
+
+  // Complete convId's ask_question before testing convId2 dynamic preset switch
+  fs.appendFileSync(
+    fp,
+    JSON.stringify({
+      step_index: 4,
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: new Date(now + 250).toISOString(),
+      content: 'A1: OK'
+    }) + '\n',
+    'utf8'
+  );
+  assert.equal(engine.refreshConversation(convId, appDataDir), true);
+
+  // Switching preset dynamically from non-Turbo to Turbo clears pending run_command wait on next annotation refresh
+  const convId2 = '66666666-7777-8888-9999-aaaaaaaaaaaa';
+  writeConversation(appDataDir, convId2, [
+    {
+      step_index: 0,
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: new Date(now - 2000).toISOString(),
+      content: '<USER_REQUEST>动态切换 Turbo</USER_REQUEST>'
+    },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(now - 500).toISOString(),
+      model: 'gemini-4-neon-xhigh',
+      tool_calls: [{ name: 'run_command', args: { CommandLine: '"dir"', WaitMsBeforeAsync: '2000' } }]
+    }
+  ]);
+  engine.refresh(true);
+  assert.equal(engine.getSnapshot(convId2, now + 6000, { skipRefresh: true }).pose, 'wait');
+
+  fs.writeFileSync(
+    path.join(annDir, `${convId2}.pbtxt`),
+    'title:"Dynamic Turbo" permission_preset:AGENT_PERMISSION_PRESET_TURBO\n',
+    'utf8'
+  );
+  assert.equal(engine.refreshConversation(convId2, appDataDir), true);
+  const afterTurboSnap = engine.getSnapshot(convId2, now + 6000, { skipRefresh: true });
+  assert.equal(afterTurboSnap.activeWait, null);
+  assert.equal(afterTurboSnap.pose, 'eat');
 
   fs.rmSync(appDataDir, { recursive: true, force: true });
 });

@@ -262,10 +262,85 @@ function isExplicitWaitStatus(status) {
   return /WAIT|PENDING_CONFIRM|PENDING_APPROV|AWAITING_USER|NEEDS_CONFIRM/.test(s);
 }
 
-function classifyToolCallsWait(toolCalls) {
-  if (!Array.isArray(toolCalls) || toolCalls.length === 0) {
-    return { kind: '', label: '', delayMs: 0, toolName: '' };
+const SLOW_SIBLING_TOOLS = new Set([
+  'search_web',
+  'read_url_content',
+  'invoke_subagent',
+  'run_workflow',
+  'image-generator',
+  'browser'
+]);
+const globalPresetFileCache = new Map();
+
+function isTurboPermissionPreset(preset) {
+  const s = String(preset || '').trim().toUpperCase();
+  if (!s) return false;
+  return s.includes('TURBO') || s === 'ALWAYS_PROCEED' || s === 'ALWAYS-PROCEED' || s.includes('AUTO_EXECUTION_EAGER');
+}
+
+function readPermissionPresetFromJsonFile(filePath) {
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+    if (!stat.isFile()) return '';
+  } catch {
+    globalPresetFileCache.delete(filePath);
+    return '';
   }
+  const cached = globalPresetFileCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.preset;
+  }
+  let preset = '';
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const us = parsed && typeof parsed.userSettings === 'object' && parsed.userSettings ? parsed.userSettings : {};
+    const candidates = [
+      us.permissionPreset,
+      us.toolPermission,
+      us.autoExecutionPolicy,
+      parsed?.permissionPreset,
+      parsed?.toolPermission,
+      parsed?.autoExecutionPolicy
+    ];
+    for (const c of candidates) {
+      if (typeof c === 'string' && c.trim()) {
+        preset = c.trim().toUpperCase();
+        break;
+      }
+    }
+  } catch {
+    preset = '';
+  }
+  globalPresetFileCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, preset });
+  return preset;
+}
+
+function readGlobalPermissionPreset(appDataDir) {
+  if (!appDataDir) return '';
+  const localSettings = path.join(appDataDir, 'settings.json');
+  const localPreset = readPermissionPresetFromJsonFile(localSettings);
+  if (localPreset) return localPreset;
+
+  const siblingConfig = path.join(path.dirname(appDataDir), 'config', 'config.json');
+  return readPermissionPresetFromJsonFile(siblingConfig);
+}
+
+function classifyToolCallsWait(toolCalls, options = {}) {
+  if (!Array.isArray(toolCalls) || toolCalls.length === 0) {
+    return { kind: '', label: '', delayMs: 0, toolName: '', isExplicit: false };
+  }
+  const isTurbo = isTurboPermissionPreset(options.permissionPreset);
+  let hasSlowSibling = false;
+  for (const tc of toolCalls) {
+    const name = tc && typeof tc.name === 'string' ? tc.name.trim() : '';
+    if (SLOW_SIBLING_TOOLS.has(name)) {
+      hasSlowSibling = true;
+      break;
+    }
+  }
+  const slowSiblingBufferMs = hasSlowSibling ? 6000 : 0;
+
   let hasPermissionTool = false;
   let minPermissionDelayMs = Infinity;
   let permissionToolName = '';
@@ -293,45 +368,55 @@ function classifyToolCallsWait(toolCalls) {
       name === 'ask_followup_question' ||
       name === 'ask_user_question'
     ) {
-      return { kind: 'question', label: '提问等待主人回答', delayMs: 0, toolName: name };
+      return { kind: 'question', label: '提问等待主人回答', delayMs: 0, toolName: name, isExplicit: true };
     }
     if (name === 'ask_custom_permission' || name.includes('permission')) {
-      return { kind: 'permission', label: '权限请求待确认', delayMs: 0, toolName: name };
+      return { kind: 'permission', label: '权限请求待确认', delayMs: 0, toolName: name, isExplicit: true };
     }
     if (name === 'notify_user' && parseBoolArg(args.BlockedOnUser)) {
-      return { kind: 'review', label: '等待主人回复/确认', delayMs: 0, toolName: name };
+      return { kind: 'review', label: '等待主人回复/确认', delayMs: 0, toolName: name, isExplicit: true };
     }
     if (
       name === 'write_file' || name === 'edit_file' || name === 'write_to_file' ||
       name === 'replace_file_content' || name === 'multi_replace_file_content'
     ) {
       if (hasRequestFeedbackTrue(args.ArtifactMetadata)) {
-        return { kind: 'review', label: '方案审查待确认', delayMs: 0, toolName: name };
+        return { kind: 'review', label: '方案审查待确认', delayMs: 0, toolName: name, isExplicit: true };
       }
     }
+
+    // In Turbo mode, terminal commands and file operations auto-execute without prompting.
+    if (isTurbo) continue;
+
     if (name === 'run_command') {
       const rawWait = parseInt(String(args.WaitMsBeforeAsync ?? '').replace(/^["'\s]+|["'\s]+$/g, ''), 10);
       const waitMs = Number.isFinite(rawWait) && rawWait > 0 ? Math.min(Math.max(rawWait, 500), 15000) : 3500;
       const bypass = parseBoolArg(args.BypassSandbox);
-      const delay = bypass ? 1200 : waitMs + 1500;
-      recordCandidate('command', '终端命令待确认', delay, name);
+      const baseDelay = bypass ? 1500 : Math.max(4000, waitMs + 2500);
+      recordCandidate('command', '终端命令待确认', baseDelay + slowSiblingBufferMs, name);
       continue;
     }
     if (
       name === 'write_file' || name === 'edit_file' || name === 'write_to_file' ||
       name === 'replace_file_content' || name === 'multi_replace_file_content' || name === 'delete_file'
     ) {
-      recordCandidate('permission', '文件操作待确认', 2000, name);
+      recordCandidate('permission', '文件操作待确认', 2500 + slowSiblingBufferMs, name);
       continue;
     }
     if (name === 'read_file' || name === 'view_file' || name === 'list_dir') {
-      recordCandidate('permission', '文件操作待确认', 2500, name);
+      recordCandidate('permission', '文件操作待确认', 4500 + slowSiblingBufferMs, name);
     }
   }
 
   return hasPermissionTool
-    ? { kind: permissionKind, label: permissionLabel, delayMs: minPermissionDelayMs, toolName: permissionToolName }
-    : { kind: '', label: '', delayMs: 0, toolName: '' };
+    ? {
+        kind: permissionKind,
+        label: permissionLabel,
+        delayMs: minPermissionDelayMs,
+        toolName: permissionToolName,
+        isExplicit: false
+      }
+    : { kind: '', label: '', delayMs: 0, toolName: '', isExplicit: false };
 }
 
 function getEntryWaitAnchorMs(entry) {
@@ -343,6 +428,7 @@ function getEntryWaitAnchorMs(entry) {
 function isEntryWaitEligible(entry) {
   if (!entry || entry.lastStepStatus === 'CANCELED') return false;
   if (!entry.lastStepWaitKind) return false;
+  if (isTurboPermissionPreset(entry.permissionPreset) && !entry.lastStepWaitIsExplicit) return false;
   if (entry.lastStepType === 'PLANNER_RESPONSE' && entry.lastStepHasToolCalls) return true;
   if (
     entry.lastStepType === 'GENERIC' &&
@@ -445,16 +531,90 @@ function decodePbtxtString(escaped) {
 
 function readAnnotationMeta(appDataDir, convId) {
   const pbPath = path.join(appDataDir, 'annotations', `${convId}.pbtxt`);
-  if (!isFile(pbPath)) return { title: '', archived: false };
+  let stat;
+  try {
+    stat = fs.statSync(pbPath);
+    if (!stat.isFile()) return { title: '', archived: false, permissionPreset: '', mtimeMs: 0, size: -1 };
+  } catch {
+    return { title: '', archived: false, permissionPreset: '', mtimeMs: 0, size: -1 };
+  }
   try {
     const raw = fs.readFileSync(pbPath, 'utf8');
     const m = /\btitle\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(raw);
     const title = m ? decodePbtxtString(m[1]) : '';
     const archived = /\barchived\s*:\s*true\b/i.test(raw);
-    return { title, archived };
+    const presetMatch = /\bpermission_preset\s*:\s*([A-Z0-9_-]+)/i.exec(raw);
+    const permissionPreset = presetMatch ? presetMatch[1].trim().toUpperCase() : '';
+    return { title, archived, permissionPreset, mtimeMs: stat.mtimeMs, size: stat.size };
   } catch {
-    return { title: '', archived: false };
+    return { title: '', archived: false, permissionPreset: '', mtimeMs: 0, size: -1 };
   }
+}
+
+function recomputePendingToolsWaitSpec(entry) {
+  if (!entry || !Array.isArray(entry.pendingToolCalls) || entry.pendingToolCalls.length === 0) return;
+  const waitSpec = classifyToolCallsWait(
+    entry.pendingToolCalls.map((item) => item.tc),
+    { permissionPreset: entry.permissionPreset }
+  );
+  if (isExplicitWaitStatus(entry.lastStepStatus)) {
+    waitSpec.delayMs = 0;
+    waitSpec.isExplicit = true;
+    if (!waitSpec.kind) {
+      waitSpec.kind = 'permission';
+      waitSpec.label = '权限/操作待确认';
+      waitSpec.toolName = entry.pendingToolCalls[0]?.tc?.name || '';
+    }
+  }
+  entry.lastStepWaitKind = waitSpec.kind;
+  entry.lastStepWaitLabel = waitSpec.label;
+  entry.lastStepWaitDelayMs = waitSpec.delayMs;
+  entry.lastStepWaitToolName = waitSpec.toolName;
+  entry.lastStepWaitIsExplicit = Boolean(waitSpec.isExplicit);
+}
+
+function syncEntryAnnotationMeta(entry) {
+  if (!entry || !entry.appDataDir) return false;
+  let changed = false;
+  const pbPath = path.join(entry.appDataDir, 'annotations', `${entry.id}.pbtxt`);
+  let stat = null;
+  try {
+    const st = fs.statSync(pbPath);
+    if (st.isFile()) stat = st;
+  } catch {}
+
+  if (stat) {
+    if (stat.mtimeMs !== entry.annotationMtimeMs || stat.size !== entry.annotationSize) {
+      const ann = readAnnotationMeta(entry.appDataDir, entry.id);
+      if (ann.title && ann.title !== entry.title) {
+        entry.title = ann.title;
+        changed = true;
+      }
+      if (ann.archived !== entry.archived) {
+        entry.archived = ann.archived;
+        changed = true;
+      }
+      if (ann.permissionPreset !== entry.annotationPermissionPreset) {
+        entry.annotationPermissionPreset = ann.permissionPreset;
+        changed = true;
+      }
+      entry.annotationMtimeMs = ann.mtimeMs;
+      entry.annotationSize = ann.size;
+    }
+  } else if (entry.annotationMtimeMs !== 0 || entry.annotationPermissionPreset) {
+    entry.annotationMtimeMs = 0;
+    entry.annotationSize = -1;
+    entry.annotationPermissionPreset = '';
+    changed = true;
+  }
+
+  const effectivePreset = entry.annotationPermissionPreset || readGlobalPermissionPreset(entry.appDataDir);
+  if (effectivePreset !== entry.permissionPreset) {
+    entry.permissionPreset = effectivePreset;
+    recomputePendingToolsWaitSpec(entry);
+    changed = true;
+  }
+  return changed;
 }
 
 function createEmptyEntry(convId, transcriptPath, appDataDir) {
@@ -504,10 +664,15 @@ function createEmptyEntry(convId, transcriptPath, appDataDir) {
     lastStepWaitLabel: '',
     lastStepWaitDelayMs: 0,
     lastStepWaitToolName: '',
+    lastStepWaitIsExplicit: false,
     pendingPlannerStepIndex: -1,
     pendingToolCalls: [],
     completedGenericSteps: new Set(),
     pendingWaitAnchorMs: 0,
+    permissionPreset: '',
+    annotationPermissionPreset: '',
+    annotationMtimeMs: 0,
+    annotationSize: -1,
     isSubagent: false,
     title: '',
     archived: false,
@@ -570,6 +735,7 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0) {
     entry.lastStepWaitLabel = '';
     entry.lastStepWaitDelayMs = 0;
     entry.lastStepWaitToolName = '';
+    entry.lastStepWaitIsExplicit = false;
     entry.pendingPlannerStepIndex = -1;
     entry.pendingToolCalls = [];
     entry.completedGenericSteps = new Set();
@@ -604,6 +770,7 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0) {
         entry.lastStepWaitLabel = '权限/操作待确认';
       }
       entry.lastStepWaitDelayMs = 0;
+      entry.lastStepWaitIsExplicit = true;
       if (!entry.pendingWaitAnchorMs) {
         entry.pendingWaitAnchorMs = Math.max(fallbackMtimeMs || 0, genericTsMs || 0, entry.lastActiveMs || 0);
       }
@@ -628,12 +795,16 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0) {
       }
 
       if (entry.pendingToolCalls.length > 0) {
-        const waitSpec = classifyToolCallsWait(entry.pendingToolCalls.map((item) => item.tc));
+        const waitSpec = classifyToolCallsWait(
+          entry.pendingToolCalls.map((item) => item.tc),
+          { permissionPreset: entry.permissionPreset }
+        );
         entry.lastStepHasToolCalls = true;
         entry.lastStepWaitKind = waitSpec.kind;
         entry.lastStepWaitLabel = waitSpec.label;
         entry.lastStepWaitDelayMs = waitSpec.delayMs;
         entry.lastStepWaitToolName = waitSpec.toolName;
+        entry.lastStepWaitIsExplicit = Boolean(waitSpec.isExplicit);
       } else {
         clearPendingWait();
       }
@@ -755,10 +926,11 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0) {
 
     const activeTools = hasTools ? entry.pendingToolCalls.map((item) => item.tc) : [];
     const waitSpec = activeTools.length > 0
-      ? classifyToolCallsWait(activeTools)
-      : { kind: '', label: '', delayMs: 0, toolName: '' };
+      ? classifyToolCallsWait(activeTools, { permissionPreset: entry.permissionPreset })
+      : { kind: '', label: '', delayMs: 0, toolName: '', isExplicit: false };
     if (hasTools && isExplicitWaitStatus(stepStatus)) {
       waitSpec.delayMs = 0;
+      waitSpec.isExplicit = true;
       if (!waitSpec.kind) {
         waitSpec.kind = 'permission';
         waitSpec.label = '权限/操作待确认';
@@ -773,6 +945,7 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0) {
     entry.lastStepWaitLabel = waitSpec.label;
     entry.lastStepWaitDelayMs = waitSpec.delayMs;
     entry.lastStepWaitToolName = waitSpec.toolName;
+    entry.lastStepWaitIsExplicit = Boolean(waitSpec.isExplicit);
 
     if (createdMs > 0) {
       entry.lastStepMs = Math.max(entry.lastStepMs || 0, createdMs);
@@ -948,7 +1121,8 @@ function updateTranscriptEntry(convId, transcriptPath, appDataDir, existingEntry
     existingEntry.mtimeMs === stat.mtimeMs &&
     existingEntry.parsedBytes === stat.size
   ) {
-    return { entry: existingEntry, changed: false };
+    const metaChanged = syncEntryAnnotationMeta(existingEntry);
+    return { entry: existingEntry, changed: metaChanged };
   }
 
   const lastLineOffset =
@@ -967,6 +1141,7 @@ function updateTranscriptEntry(convId, transcriptPath, appDataDir, existingEntry
   );
 
   let entry = canIncremental ? existingEntry : createEmptyEntry(convId, transcriptPath, appDataDir);
+  syncEntryAnnotationMeta(entry);
   let startOffset = canIncremental ? lastLineOffset : 0;
   let bytesToRead = stat.size - startOffset;
 
@@ -1052,11 +1227,7 @@ function updateTranscriptEntry(convId, transcriptPath, appDataDir, existingEntry
     entry.lastActiveIso = new Date(stat.mtimeMs).toISOString();
   }
 
-  if (!entry.title && appDataDir) {
-    const ann = readAnnotationMeta(appDataDir, convId);
-    if (ann.title) entry.title = ann.title;
-    entry.archived = ann.archived;
-  }
+  syncEntryAnnotationMeta(entry);
 
   // Prune old rolling events (> 8 days)
   const cutoff = Date.now() - (SEVEN_DAYS_MS + 24 * 3600 * 1000);
@@ -1794,6 +1965,7 @@ class TranscriptEngine {
 module.exports = {
   TranscriptEngine,
   classifyToolCallsWait,
+  isTurboPermissionPreset,
   getEntryWaitState,
   getEntryPendingWaitRemainingMs,
   isEntryThinking,
