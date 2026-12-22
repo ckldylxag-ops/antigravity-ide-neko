@@ -227,3 +227,12 @@ test('TranscriptEngine getSnapshot supports workspaceFoldersOverride and aggrega
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('native/neko_overlay.ps1 has UTF-8 BOM so Windows PowerShell 5.1 parses Chinese/Unicode cleanly on CP936', () => {
+  const psPath = path.resolve(__dirname, '..', 'native', 'neko_overlay.ps1');
+  const buf = fs.readFileSync(psPath);
+  assert.ok(buf.length >= 3);
+  assert.equal(buf[0], 0xef, 'Expected UTF-8 BOM byte 0 (0xEF)');
+  assert.equal(buf[1], 0xbb, 'Expected UTF-8 BOM byte 1 (0xBB)');
+  assert.equal(buf[2], 0xbf, 'Expected UTF-8 BOM byte 2 (0xBF)');
+});

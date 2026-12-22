@@ -215,11 +215,23 @@ public class NekoOverlayHost
                 _instanceMutex = new Mutex(true, _mutexName, out createdNew);
                 if (!createdNew)
                 {
-                    try { _instanceMutex.Close(); } catch { }
-                    _instanceMutex = null;
-                    Console.Out.WriteLine("{\"event\":\"already_running\"}");
-                    Console.Out.Flush();
-                    return;
+                    bool acquired = false;
+                    try
+                    {
+                        acquired = _instanceMutex.WaitOne(1200);
+                    }
+                    catch (AbandonedMutexException)
+                    {
+                        acquired = true;
+                    }
+                    if (!acquired)
+                    {
+                        try { _instanceMutex.Close(); } catch { }
+                        _instanceMutex = null;
+                        Console.Out.WriteLine("{\"event\":\"already_running\"}");
+                        Console.Out.Flush();
+                        return;
+                    }
                 }
                 _ownsMutex = true;
             }

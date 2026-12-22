@@ -118,6 +118,17 @@ function escapeXml(str) {
     .replace(/'/g, '&apos;');
 }
 
+function normalizePackagedContent(rel, buf) {
+  // Windows PowerShell 5.1 parses .ps1 files without UTF-8 BOM using the system ANSI code page (e.g. CP936/GBK),
+  // which corrupts non-ASCII C# string literals and breaks Add-Type compilation. Always ensure UTF-8 BOM on .ps1 files.
+  if (/\.ps1$/i.test(rel)) {
+    if (buf.length < 3 || buf[0] !== 0xef || buf[1] !== 0xbb || buf[2] !== 0xbf) {
+      return Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), buf]);
+    }
+  }
+  return buf;
+}
+
 function collectFiles(dir, relPrefix, out) {
   const items = fs.readdirSync(dir, { withFileTypes: true });
   for (const item of items) {
@@ -126,7 +137,7 @@ function collectFiles(dir, relPrefix, out) {
     if (item.isDirectory()) {
       collectFiles(abs, rel, out);
     } else if (item.isFile()) {
-      out.push({ zipPath: `extension/${rel}`, data: fs.readFileSync(abs) });
+      out.push({ zipPath: `extension/${rel}`, data: normalizePackagedContent(rel, fs.readFileSync(abs)) });
     }
   }
 }
