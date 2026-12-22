@@ -268,37 +268,56 @@ public class NekoOverlayHost
         _app.Run();
     }
 
-    private Point GetDefaultCornerPosition(int slotIndex, double width, double height)
+    private static double GetPadX(double size) { return Math.Ceiling(size * 0.12 + 10.0); }
+    private static double GetPadTop(double size) { return Math.Ceiling(size * 0.14 + 14.0); }
+    private static double GetPadBottom() { return 14.0; }
+
+    private Point GetDefaultCornerPosition(int slotIndex, double size)
     {
         var wa = SystemParameters.WorkArea;
-        double rightX = wa.Right - width - 16;
+        double rightX = wa.Right - size - 16;
         double leftX = wa.Left + 16;
-        double bottomY = wa.Bottom - height - 8;
+        double bottomY = wa.Bottom - size - 8;
+        double padX = GetPadX(size);
+        double padTop = GetPadTop(size);
 
+        double visX, visY;
         if (slotIndex <= 0)
         {
-            return new Point(rightX, bottomY);
+            visX = rightX;
+            visY = bottomY;
         }
-        if (slotIndex == 1)
+        else if (slotIndex == 1)
         {
-            return new Point(leftX, bottomY);
+            visX = leftX;
+            visY = bottomY;
         }
-        if (slotIndex == 2)
+        else if (slotIndex == 2)
         {
-            return new Point(Math.Max(leftX, rightX - width - 20), bottomY);
+            visX = Math.Max(leftX, rightX - size - 20);
+            visY = bottomY;
         }
-        if (slotIndex == 3)
+        else if (slotIndex == 3)
         {
-            return new Point(Math.Min(rightX, leftX + width + 20), bottomY);
+            visX = Math.Min(rightX, leftX + size + 20);
+            visY = bottomY;
         }
-        int tier = (slotIndex - 2) / 2;
-        bool isLeft = (slotIndex % 2) == 1;
-        double y = Math.Max(wa.Top + 16, bottomY - tier * (height + 16));
-        return new Point(isLeft ? leftX : rightX, y);
+        else
+        {
+            int tier = (slotIndex - 2) / 2;
+            bool isLeft = (slotIndex % 2) == 1;
+            visX = isLeft ? leftX : rightX;
+            visY = Math.Max(wa.Top + 16, bottomY - tier * (size + 16));
+        }
+        return new Point(visX - padX, visY - padTop);
     }
 
     private void BuildPetWindow()
     {
+        double padX = GetPadX(_size);
+        double padTop = GetPadTop(_size);
+        double padBottom = GetPadBottom();
+
         _petWin = new Window
         {
             Title = "Antigravity Neko Overlay",
@@ -308,11 +327,11 @@ public class NekoOverlayHost
             Topmost = true,
             ShowInTaskbar = false,
             ResizeMode = ResizeMode.NoResize,
-            Width = _size,
-            Height = _size
+            Width = _size + padX * 2.0,
+            Height = _size + padTop + padBottom
         };
 
-        var defPos = GetDefaultCornerPosition(_slotIndex, _size, _size);
+        var defPos = GetDefaultCornerPosition(_slotIndex, _size);
         _petWin.Left = defPos.X;
         _petWin.Top = defPos.Y;
         ClampPetPosition();
@@ -338,6 +357,9 @@ public class NekoOverlayHost
 
         _petImage = new Image
         {
+            Width = _size,
+            Height = _size,
+            Margin = new Thickness(padX, padTop, padX, padBottom),
             Stretch = Stretch.Uniform,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Bottom,
@@ -348,7 +370,7 @@ public class NekoOverlayHost
         };
         RenderOptions.SetBitmapScalingMode(_petImage, BitmapScalingMode.HighQuality);
 
-        var rootGrid = new Grid { Background = Brushes.Transparent };
+        var rootGrid = new Grid { Background = null };
         rootGrid.Children.Add(_petImage);
         _petWin.Content = rootGrid;
         _petWin.ContextMenu = BuildContextMenu();
@@ -723,10 +745,12 @@ public class NekoOverlayHost
 
     private void ClampPetPosition()
     {
-        double minX = SystemParameters.VirtualScreenLeft;
+        double padX = GetPadX(_size);
+        double padTop = GetPadTop(_size);
+        double minX = SystemParameters.VirtualScreenLeft - padX;
         double minY = SystemParameters.VirtualScreenTop;
-        double maxX = minX + SystemParameters.VirtualScreenWidth - _petWin.Width;
-        double maxY = minY + SystemParameters.VirtualScreenHeight - _petWin.Height;
+        double maxX = SystemParameters.VirtualScreenLeft + SystemParameters.VirtualScreenWidth - _size - padX;
+        double maxY = SystemParameters.VirtualScreenTop + SystemParameters.VirtualScreenHeight - _size - padTop;
         if (_petWin.Left < minX) _petWin.Left = minX;
         if (_petWin.Top < minY) _petWin.Top = minY;
         if (_petWin.Left > maxX) _petWin.Left = maxX;
@@ -736,12 +760,12 @@ public class NekoOverlayHost
     private void UpdateFlipState()
     {
         var wa = SystemParameters.WorkArea;
-        _flippedLeft = _petWin.Left < (wa.Left + wa.Width * 0.22);
+        _flippedLeft = (_petWin.Left + GetPadX(_size)) < (wa.Left + wa.Width * 0.22);
     }
 
     private void ResetToBottomRight()
     {
-        var defPos = GetDefaultCornerPosition(_slotIndex, _petWin.Width, _petWin.Height);
+        var defPos = GetDefaultCornerPosition(_slotIndex, _size);
         _petWin.Left = defPos.X;
         _petWin.Top = defPos.Y;
         ClampPetPosition();
@@ -1062,8 +1086,12 @@ public class NekoOverlayHost
         double bw = _bubbleWin.ActualWidth > 10 ? _bubbleWin.ActualWidth : 230;
         double bh = _bubbleWin.ActualHeight > 10 ? _bubbleWin.ActualHeight : 100;
 
-        double left = _petWin.Left + (_petWin.Width - bw) / 2.0;
-        double top = _petWin.Top - bh + 2;
+        double visLeft = _petWin.Left + GetPadX(_size);
+        double visTop = _petWin.Top + GetPadTop(_size);
+        double visBottom = visTop + _size;
+
+        double left = visLeft + (_size - bw) / 2.0;
+        double top = visTop - bh - Math.Ceiling(_size * 0.06);
 
         double minX = SystemParameters.VirtualScreenLeft + 6;
         double maxX = SystemParameters.VirtualScreenLeft + SystemParameters.VirtualScreenWidth - bw - 6;
@@ -1071,7 +1099,7 @@ public class NekoOverlayHost
 
         if (top < minY)
         {
-            top = _petWin.Top + _petWin.Height - 2;
+            top = visBottom - 2;
         }
         if (left < minX) left = minX;
         if (left > maxX) left = maxX;
@@ -1439,14 +1467,27 @@ public class NekoOverlayHost
             double nextSize = Math.Max(72, Math.Min(220, GetDbl(prefs, "size", _size)));
             if (Math.Abs(nextSize - _size) > 0.5)
             {
-                double dx = _flippedLeft ? 0.0 : (_size - nextSize);
-                double dy = _size - nextSize;
+                double oldPadX = GetPadX(_size);
+                double oldPadTop = GetPadTop(_size);
+                double oldVisLeft = _petWin.Left + oldPadX;
+                double oldVisBottom = _petWin.Top + oldPadTop + _size;
+
+                double newPadX = GetPadX(nextSize);
+                double newPadTop = GetPadTop(nextSize);
+                double padBottom = GetPadBottom();
+                double newVisLeft = _flippedLeft ? oldVisLeft : (oldVisLeft + _size - nextSize);
+                double newVisTop = oldVisBottom - nextSize;
+
                 _size = nextSize;
-                _petWin.Width = _size;
-                _petWin.Height = _size;
-                _petWin.Left += dx;
-                _petWin.Top += dy;
+                _petImage.Width = _size;
+                _petImage.Height = _size;
+                _petImage.Margin = new Thickness(newPadX, newPadTop, newPadX, padBottom);
+                _petWin.Width = _size + newPadX * 2.0;
+                _petWin.Height = _size + newPadTop + padBottom;
+                _petWin.Left = newVisLeft - newPadX;
+                _petWin.Top = newVisTop - newPadTop;
                 ClampPetPosition();
+                if (_bubbleStage > 0) PositionAndShowBubble();
             }
             _opacity = Math.Max(0.35, Math.Min(1.0, GetDbl(prefs, "opacity", _opacity)));
             _petWin.Opacity = _opacity;
