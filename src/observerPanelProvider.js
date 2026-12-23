@@ -105,7 +105,7 @@ ObserverPanelProvider.prototype._renderHtml = function (webview) {
       <div class="obs-title-group">
         <img class="obs-logo" src="${logoUri}" alt="logo" />
         <div>
-          <h1 class="obs-title">Gemini 猫娘观察台 · 反重力观察窗</h1>
+          <h1 class="obs-title">Gemini 娘观察台 · 反重力观察窗</h1>
           <div class="obs-sub">纯只读解析本地 Antigravity transcript.jsonl · 无侵入式 IDE 原生面板</div>
         </div>
       </div>

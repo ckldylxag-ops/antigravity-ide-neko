@@ -217,7 +217,7 @@ class NekoSidebarProvider {
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${webview.cspSource} data: blob:; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; media-src ${webview.cspSource} data: blob:;" />
   <link rel="stylesheet" href="${cssUri}" />
-  <title>Gemini 猫娘观察台</title>
+  <title>Gemini 娘观察台</title>
 </head>
 <body>
   <div id="gn-root" class="gn-root" data-pose="idle">

@@ -35,11 +35,11 @@ class StatusBarController {
     }
 
     if (!snapshot || !snapshot.active) {
-      this.item.text = '$(heart) 猫娘待机';
+      this.item.text = '$(heart) 待机';
       this.item.backgroundColor = undefined;
       this.item.color = undefined;
       const tip = new vscode.MarkdownString(
-        '**Gemini 猫娘观察台**\n\n暂未检测到活跃的 Antigravity 对话日志。\n\n点击打开观察窗口。'
+        '**Gemini 娘观察台**\n\n暂未检测到活跃的 Antigravity 对话日志。\n\n点击打开观察窗口。'
       );
       tip.isTrusted = true;
       this.item.tooltip = tip;
@@ -53,7 +53,7 @@ class StatusBarController {
     const modelShort = shortModelName(act.modelLabel);
 
     if (wait) {
-      this.item.text = `$(bell-dot) 猫娘待确认 · 【${wait.projectName}】${wait.label}`;
+      this.item.text = `$(bell-dot) 待确认 · 【${wait.projectName}】${wait.label}`;
       this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
     } else if (snapshot.pose === 'eat') {
       const speedPart = act.speedTokPerSec ? ` · ${act.speedTokPerSec}t/s` : '';
@@ -66,7 +66,7 @@ class StatusBarController {
     }
 
     const lines = [
-      `### 🐱 Gemini 猫娘观察台 (${act.modelLabel})`,
+      `### 🐱 Gemini 娘观察台 (${act.modelLabel})`,
       '',
       `- **当前会话**：${act.title}`,
       `- **上下文占用**：\`${act.contextPct}%\`（${formatTokens(act.currentTokens)} / ${formatTokens(act.contextCeiling)}${act.compactCount > 0 ? `，已压缩 ${act.compactCount} 次` : ''}）`,

@@ -1,7 +1,7 @@
 {
   "name": "antigravity-ide-neko",
-  "displayName": "Gemini 猫娘观察台 · Antigravity IDE Observer",
-  "description": "专为 Antigravity IDE / VS Code 打造的原生无侵入 Gemini 猫娘交互挂件与上下文 / Token / 每日热力图观察窗：五帧表情差分联动、双套默认皮肤、摸头三段式气泡、离线音效、状态栏紧凑胶囊、上下文深度拆解与 18 周热力图。",
+  "displayName": "Gemini 娘观察台 · Antigravity IDE Observer",
+  "description": "专为 Antigravity IDE / VS Code 打造的原生无侵入 Gemini 娘交互挂件与上下文 / Token / 每日热力图观察窗：五帧表情差分联动、双套默认皮肤、摸头三段式气泡、离线音效、状态栏紧凑胶囊、上下文深度拆解与 18 周热力图。",
   "version": "1.1.0",
   "publisher": "antigravity-community",
   "license": "MIT",
@@ -33,7 +33,7 @@
       "activitybar": [
         {
           "id": "antigravity-neko-sidebar",
-          "title": "Gemini 猫娘观察台",
+          "title": "Gemini 娘观察台",
           "icon": "media/activity-icon.svg"
         }
       ]
@@ -44,7 +44,7 @@
           "type": "webview",
           "id": "antigravityNeko.petView",
           "name": "猫娘陪伴窗",
-          "contextualTitle": "Gemini 猫娘"
+          "contextualTitle": "Gemini 娘"
         }
       ]
     },
@@ -63,7 +63,7 @@
       },
       {
         "command": "antigravityNeko.focusPet",
-        "title": "显示 Gemini 猫娘面板",
+        "title": "显示 Gemini 娘面板",
         "category": "Antigravity 猫娘观察台",
         "icon": "$(heart)"
       },

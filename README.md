@@ -1,6 +1,6 @@
-# Gemini 猫娘观察台 · Antigravity IDE Observer (`antigravity-ide-neko`)
+# Gemini 娘观察台 · Antigravity IDE Observer (`antigravity-ide-neko`)
 
-> 专为 **Google Antigravity IDE**（及安装 Antigravity 扩展的 **VS Code**）打造的**原生无侵入** Gemini 猫娘陪伴挂件、底部状态栏统计胶囊、上下文深度观察窗与 18 周每日 Token 热力图扩展。
+> 专为 **Google Antigravity IDE**（及安装 Antigravity 扩展的 **VS Code**）打造的**原生无侵入** Gemini 娘陪伴挂件、底部状态栏统计胶囊、上下文深度观察窗与 18 周每日 Token 热力图扩展。
 
 本扩展参考并致谢开源项目 [`yunjuanyunshu114-byte/antigravity-observer`](https://github.com/yunjuanyunshu114-byte/antigravity-observer)（MIT 许可），采用标准 VS Code Extension API（`.vsix`）实现：**不修改 IDE 核心文件、不注入 `app.asar`、不触发 `[Unsupported]` 校验警告、IDE 升级不丢失**。
 
